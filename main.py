@@ -15,6 +15,7 @@ from astrbot.api.web import error_response, json_response, request
 from astrbot.core.message.message_event_result import MessageChain
 from astrbot.core.star.filter.command import GreedyStr
 
+from . import alert_logic
 from .chart_generator import ExchangeRateChartGenerator
 
 PLUGIN_NAME = "astrbot_plugin_exchangerate_icbc"
@@ -22,7 +23,7 @@ PLUGIN_NAME = "astrbot_plugin_exchangerate_icbc"
 _KNOWN_SESSION_LIMIT = 500
 
 
-@register(PLUGIN_NAME, "Yuuu0109", "工商银行汇率监控插件", "1.6.0")
+@register(PLUGIN_NAME, "Yuuu0109", "工商银行汇率监控插件", "1.7.0")
 class ICBCExchangeRatePlugin(Star):
     def __init__(self, context: Context):
         super().__init__(context)
@@ -37,6 +38,11 @@ class ICBCExchangeRatePlugin(Star):
             "chart_cron_by_session": {},  # userId/groupId -> 该会话专属的推送cron
             "price_extremes": {},  # currency -> {"buy_high": {price, time}, "buy_low": {price, time}, "sell_high": {price, time}, "sell_low": {price, time}}
             "known_sessions": {},  # UMO -> 可读名称，记录收到过消息的会话
+            "notify_settings": {},  # UMO -> 防刷屏/重复提醒/免打扰/波动提醒开关
+            "alert_params": {},  # 防刷屏与波动加速的全局参数，缺省项用默认值
+            "recent_ticks": {},  # currency -> 近期价格明细（含加速期间），与走势图数据分开
+            "volatility_state": {},  # currency -> 加速模式与转折识别状态
+            "pending_digest": {},  # UMO -> 免打扰期间暂存的提醒
         }
 
         self.monitor_task: asyncio.Task | None = None
@@ -505,6 +511,7 @@ class ICBCExchangeRatePlugin(Star):
             yield event.plain_result("当前没有任何监控规则或曲线追踪。")
             return
 
+        parts.append("※ 提醒设置:\n" + self._notify_summary(session_id))
         yield event.plain_result("\n\n".join(parts))
 
     @filter.command("icbc_cron")
@@ -681,6 +688,227 @@ class ICBCExchangeRatePlugin(Star):
         self._chart_wakeup.set()
 
         yield event.plain_result(f"走势图定时推送频率已修改为: {cron_expr}")
+
+    # ========== 提醒设置指令 ==========
+
+    @staticmethod
+    def _parse_switch(switch: str) -> bool | None:
+        value = (switch or "").strip().lower()
+        if value in ("on", "开", "开启"):
+            return True
+        if value in ("off", "关", "关闭"):
+            return False
+        return None
+
+    def _notify_summary(self, session_id: str) -> str:
+        settings = self._notify_for(session_id)
+        repeat = settings["repeat_hours"]
+        repeat_text = f"每 {repeat:g} 小时" if repeat else "关闭"
+        quiet_text = (
+            f"{settings['quiet_start']}-{settings['quiet_end']}"
+            if settings["quiet_enabled"]
+            else "关闭"
+        )
+        return (
+            f"防刷屏 {'开启' if settings['anti_spam'] else '关闭'} · "
+            f"重复提醒 {repeat_text} · 免打扰 {quiet_text} · "
+            f"波动提醒 {'开启' if settings['volatility'] else '关闭'}"
+        )
+
+    @filter.command("icbc_antispam")
+    async def antispam_cmd(self, event: AstrMessageEvent, switch: str = ""):
+        """开启/关闭防刷屏。用法: /icbc_antispam on 或 /icbc_antispam off"""
+        session_id = event.unified_msg_origin
+        enabled = self._parse_switch(switch)
+        if not session_id or enabled is None:
+            yield event.plain_result("用法: /icbc_antispam on 或 /icbc_antispam off")
+            return
+        await self._update_notify(session_id, {"anti_spam": enabled})
+        if enabled:
+            params = self._alert_params()
+            yield event.plain_result(
+                "已开启防刷屏：越线只提醒一次，继续创新低/新高 "
+                f"{params['step_pct']:g}% 时再提醒，同一次检查的提醒合并为一条。"
+            )
+        else:
+            yield event.plain_result("已关闭防刷屏：越线期间每次检查都会提醒。")
+
+    @filter.command("icbc_repeat")
+    async def repeat_cmd(self, event: AstrMessageEvent, hours: str = ""):
+        """设置持续越线时的重复提醒间隔。用法: /icbc_repeat 4（0 为关闭）"""
+        session_id = event.unified_msg_origin
+        if not session_id or not hours.strip():
+            yield event.plain_result("用法: /icbc_repeat 小时数，0 为关闭")
+            return
+        try:
+            settings = await self._update_notify(
+                session_id, {"repeat_hours": hours.strip()}
+            )
+        except ValueError as e:
+            yield event.plain_result(str(e))
+            return
+        value = settings["repeat_hours"]
+        if not value:
+            yield event.plain_result("已关闭重复提醒。")
+            return
+        tail = (
+            ""
+            if settings["anti_spam"]
+            else "\n当前未开启防刷屏，越线期间本就每次检查都会提醒。"
+        )
+        yield event.plain_result(f"价格持续越线时，每 {value:g} 小时再提醒一次。{tail}")
+
+    @filter.command("icbc_quiet")
+    async def quiet_cmd(
+        self, event: AstrMessageEvent, switch: str = "", time_range: str = ""
+    ):
+        """开启/关闭免打扰。用法: /icbc_quiet on 23:00-08:00 或 /icbc_quiet off"""
+        session_id = event.unified_msg_origin
+        enabled = self._parse_switch(switch)
+        if not session_id or enabled is None:
+            yield event.plain_result(
+                "用法: /icbc_quiet on [23:00-08:00] 或 /icbc_quiet off"
+            )
+            return
+        patch: dict = {"quiet_enabled": enabled}
+        if enabled and time_range.strip():
+            rng = alert_logic.parse_quiet_range(time_range)
+            if rng is None:
+                yield event.plain_result(
+                    "时段格式应为 HH:MM-HH:MM，例如 23:00-08:00，且起止不能相同。"
+                )
+                return
+            patch["quiet_start"], patch["quiet_end"] = rng
+        settings = await self._update_notify(session_id, patch)
+        if enabled:
+            yield event.plain_result(
+                f"已开启免打扰：{settings['quiet_start']}-{settings['quiet_end']} "
+                "期间的提醒会在结束时合并为一条汇总发送。"
+            )
+        else:
+            pending = session_id in (self.data.get("pending_digest") or {})
+            tail = "\n已暂存的提醒会在下次检查时发送。" if pending else ""
+            yield event.plain_result(f"已关闭免打扰。{tail}")
+
+    @filter.command("icbc_vol")
+    async def volatility_cmd(self, event: AstrMessageEvent, switch: str = ""):
+        """波动提醒开关与状态。用法: /icbc_vol on、/icbc_vol off，或 /icbc_vol 查看状态"""
+        session_id = event.unified_msg_origin
+        if not session_id:
+            yield event.plain_result("无法识别当前会话。")
+            return
+        if switch.strip():
+            enabled = self._parse_switch(switch)
+            if enabled is None:
+                yield event.plain_result(
+                    "用法: /icbc_vol on、/icbc_vol off 或 /icbc_vol"
+                )
+                return
+            await self._update_notify(session_id, {"volatility": enabled})
+            if not enabled:
+                yield event.plain_result("已关闭波动提醒。")
+                return
+            has_targets = (self.data.get("monitors") or {}).get(session_id) or (
+                self.data.get("chart_monitors") or {}
+            ).get(session_id)
+            tail = (
+                ""
+                if has_targets
+                else "\n当前会话还没有监控规则或曲线追踪，添加后才会生效。"
+            )
+            yield event.plain_result(
+                "已开启波动提醒：对本会话监控和追踪的币种生效。" + tail
+            )
+            return
+
+        yield event.plain_result(await self._volatility_report(session_id))
+
+    async def _volatility_report(self, session_id: str) -> str:
+        settings = self._notify_for(session_id)
+        params = self._alert_params()
+        lines = [
+            f"波动提醒：{'已开启' if settings['volatility'] else '未开启'}",
+            f"{params['window_minutes']} 分钟内涨跌 ≥{params['trigger_pct']:g}% 时每 "
+            f"{params['fast_interval_minutes']} 分钟检查，最长 "
+            f"{params['max_fast_minutes']} 分钟，结束后冷却 "
+            f"{params['cooldown_minutes']} 分钟；转折幅度 {params['reversal_pct']:g}%",
+        ]
+
+        rates = await self.fetch_exchange_rates()
+        interest = self._currency_interest(rates) if rates else {}
+        names = [name for name, sessions in interest.items() if session_id in sessions]
+        if not names:
+            lines.append("当前会话没有可用的监控或追踪币种。")
+            return "\n".join(lines)
+
+        vstates = self.data.get("volatility_state") or {}
+        for name in names:
+            vstate = vstates.get(name) or {}
+            types = interest[name][session_id] or {"sell", "buy"}
+            if vstate.get("mode") == "fast":
+                mode = f"加速中（{alert_logic.short_time(vstate.get('since'))} 起）"
+            else:
+                mode = "常规"
+            change_label = alert_logic.PRICE_TYPE_NAMES.get(
+                vstate.get("change_type"), "购汇价"
+            )
+            parts = [
+                f"【{name}】{mode}",
+                f"{params['window_minutes']} 分钟 {change_label} "
+                f"{alert_logic.fmt_pct(float(vstate.get('change_pct') or 0))}",
+            ]
+            for ptype in ("sell", "buy"):
+                if ptype not in types:
+                    continue
+                track = vstate.get(ptype) or {}
+                label = alert_logic.PRICE_TYPE_NAMES[ptype]
+                if track.get("dir") == "up":
+                    parts.append(
+                        f"{label}上涨中，高点 {alert_logic.fmt_price(track['ext'])}"
+                    )
+                elif track.get("dir") == "down":
+                    parts.append(
+                        f"{label}下跌中，低点 {alert_logic.fmt_price(track['ext'])}"
+                    )
+                turn = track.get("last_turn")
+                if turn:
+                    verb = "见顶回落" if turn["dir"] == "down" else "见底回升"
+                    parts.append(
+                        f"最近转折 {alert_logic.short_time(turn['time'])} {label}{verb}"
+                    )
+            lines.append("\n".join(parts))
+        return "\n\n".join([lines[0] + "\n" + lines[1]] + lines[2:])
+
+    @filter.command("icbc_param")
+    async def param_cmd(self, event: AstrMessageEvent, name: str = "", value: str = ""):
+        """查看或修改防刷屏与波动参数。用法: /icbc_param 或 /icbc_param 触发 0.3"""
+        params = self._alert_params()
+        if not name.strip():
+            lines = ["当前参数（/icbc_param 名称 数值 修改）："]
+            for key, spec in alert_logic.ALERT_PARAM_SPECS.items():
+                lines.append(
+                    f"{spec[4]}：{params[key]:g} {spec[5]}（{spec[1]:g}~{spec[2]:g}）"
+                )
+            yield event.plain_result("\n".join(lines))
+            return
+
+        key = alert_logic.PARAM_ALIASES.get(name.strip(), name.strip())
+        if key not in alert_logic.ALERT_PARAM_SPECS:
+            names = "、".join(alert_logic.PARAM_ALIASES)
+            yield event.plain_result(f"未知参数：{name}。可用参数：{names}")
+            return
+        if not value.strip():
+            yield event.plain_result(f"用法: /icbc_param {name} 数值")
+            return
+        try:
+            merged = alert_logic.validate_params_patch(params, {key: value.strip()})
+        except ValueError as e:
+            yield event.plain_result(str(e))
+            return
+        self.data["alert_params"] = merged
+        await self.save_data()
+        spec = alert_logic.ALERT_PARAM_SPECS[key]
+        yield event.plain_result(f"已将{spec[4]}设为 {merged[key]:g} {spec[5]}。")
 
     async def _collect_chart_data(self, rates: list):
         """采集追踪币种的历史数据，保留最近7个工作日（约9自然天）的数据。"""
@@ -884,6 +1112,12 @@ class ICBCExchangeRatePlugin(Star):
             "/icbc_chart [币种]：查看汇率走势折线图。\n"
             "/icbc_chart_auto [on/off]：开启/关闭定时推送走势图。\n"
             "/icbc_chart_cron [cron表达式]：设置走势图推送频率（默认工作日中午12点）。\n\n"
+            "※ 提醒设置（按会话生效）：\n"
+            "/icbc_antispam [on/off]：防刷屏，越线只提醒一次，继续创新低/新高再提醒（默认开启）。\n"
+            "/icbc_repeat [小时]：持续越线时的重复提醒间隔，0 为关闭（默认关闭）。\n"
+            "/icbc_quiet [on/off] [23:00-08:00]：免打扰，期间的提醒在结束时合并汇总。\n"
+            "/icbc_vol [on/off]：波动提醒，大幅波动时临时加快检查并提醒转折；不带参数查看状态。\n"
+            "/icbc_param [名称] [数值]：查看或修改防刷屏与波动参数（全局）。\n\n"
             "※ 其他设置：\n"
             "/icbc_cron [cron表达式]：自定义后台监控刷新频率。\n"
             "/icbc_help：查看此帮助信息。\n\n"
@@ -905,22 +1139,85 @@ class ICBCExchangeRatePlugin(Star):
         "sell": ("foreignSell", "购汇价"),
     }
 
-    async def _check_and_notify_monitors(self, rates: list):
-        """分离出来的规则阈值检查与消息触发逻辑。"""
+    # ========== 提醒设置、防刷屏、免打扰与波动加速 ==========
+
+    def _notify_for(self, session_id: str) -> dict:
+        """返回会话实际生效的提醒设置（未设置的字段取默认值）。"""
+        return alert_logic.effective_notify(
+            (self.data.get("notify_settings") or {}).get(session_id)
+        )
+
+    def _alert_params(self) -> dict:
+        return alert_logic.effective_params(self.data.get("alert_params"))
+
+    async def _update_notify(self, session_id: str, patch: dict) -> dict:
+        """校验并保存会话提醒设置的局部更新，返回更新后的生效值。"""
+        clean = alert_logic.validate_notify_patch(patch)
+        store = self.data.setdefault("notify_settings", {})
+        merged = dict(store.get(session_id) or {})
+        merged.update(clean)
+        store[session_id] = merged
+        await self.save_data()
+        return alert_logic.effective_notify(merged)
+
+    def _currency_interest(self, rates: list) -> dict[str, dict[str, set]]:
+        """汇总各币种（标准中文名）被哪些会话关注，以及关注的价格类型。
+
+        只有曲线追踪、没有阈值规则的会话，价格类型集合为空，表示两种都关注。
+        """
+        interest: dict[str, dict[str, set]] = {}
+        for session_id, rules in (self.data.get("monitors") or {}).items():
+            for rule in rules or []:
+                currency = rule.get("currency") or ""
+                rate = (
+                    self._find_rate_by_currency(rates, currency) if currency else None
+                )
+                if not rate or not rate.get("currencyCHName"):
+                    continue
+                interest.setdefault(rate["currencyCHName"], {}).setdefault(
+                    session_id, set()
+                ).add(rule.get("type", "sell"))
+        for session_id, names in (self.data.get("chart_monitors") or {}).items():
+            for currency in names or []:
+                rate = (
+                    self._find_rate_by_currency(rates, currency) if currency else None
+                )
+                if not rate or not rate.get("currencyCHName"):
+                    continue
+                interest.setdefault(rate["currencyCHName"], {}).setdefault(
+                    session_id, set()
+                )
+        return interest
+
+    def _any_fast(self) -> bool:
+        return any(
+            isinstance(item, dict) and item.get("mode") == "fast"
+            for item in (self.data.get("volatility_state") or {}).values()
+        )
+
+    def _digest_for(self, session_id: str, settings: dict, now: datetime) -> dict:
+        digests = self.data.setdefault("pending_digest", {})
+        if session_id not in digests:
+            digests[session_id] = alert_logic.new_digest(settings, now)
+        return digests[session_id]
+
+    async def _check_and_notify_monitors(
+        self, rates: list, now: datetime, outbox: dict[str, list[str]]
+    ):
+        """检查阈值规则；需要提醒的消息放入 outbox，免打扰期间写入汇总。"""
         monitors = self.data.get("monitors", {})
         if not monitors:
             return
 
+        params = self._alert_params()
+        digests = self.data.setdefault("pending_digest", {})
         is_changed = False
         for session_id, rules in monitors.items():
-            messages = []
+            settings = self._notify_for(session_id)
+            quiet = alert_logic.quiet_active(settings, now)
             for rule in rules:
-                cur_name = rule["currency"]
-                condition = rule["condition"]
-                threshold = rule["threshold"]
                 price_type = rule.get("type", "sell")
-
-                target_rate = self._find_rate_by_currency(rates, cur_name)
+                target_rate = self._find_rate_by_currency(rates, rule["currency"])
                 if not target_rate:
                     continue
 
@@ -928,57 +1225,278 @@ class ICBCExchangeRatePlugin(Star):
                 field_key, type_name = self._PRICE_TYPE_MAP.get(
                     price_type, ("foreignSell", "购汇价")
                 )
-
                 try:
                     price = float(target_rate.get(field_key, 0))
-                except ValueError:
+                except (TypeError, ValueError):
                     continue
-
                 if price <= 0:
                     continue
 
-                triggered = (condition == "高于" and price > threshold) or (
-                    condition == "低于" and price < threshold
+                before = (
+                    rule.get("last_triggered"),
+                    rule.get("notified_price"),
+                    rule.get("notified_at"),
                 )
-
-                if triggered:
-                    messages.append(
-                        f"汇率提醒: {target_rate['currencyCHName']} {type_name}为 {price}，已{condition}设定的阈值 {threshold}！"
-                    )
-                    if not rule.get("last_triggered", False):
-                        rule["last_triggered"] = True
-                        is_changed = True
-                elif not triggered and rule.get("last_triggered", False):
-                    # 汇率回落/升回，重置触发状态
-                    rule["last_triggered"] = False
+                base = rule.get("notified_price")
+                kind = alert_logic.evaluate_rule(
+                    rule,
+                    price,
+                    now,
+                    settings["anti_spam"],
+                    settings["repeat_hours"],
+                    params,
+                )
+                after = (
+                    rule.get("last_triggered"),
+                    rule.get("notified_price"),
+                    rule.get("notified_at"),
+                )
+                if before != after:
                     is_changed = True
 
-            # 推送通知
-            for msg in messages:
-                logger.info(f"触发推送给 {session_id}: {msg}")
-                try:
-                    await self.context.send_message(
-                        session_id, MessageChain(chain=[Plain(msg)])
+                name = target_rate.get("currencyCHName") or rule["currency"]
+                if quiet:
+                    # 免打扰期间：有新提醒时建立汇总条目，之后每次检查更新期间极值
+                    key = f"{name}|{price_type}|{rule['condition']}"
+                    if kind:
+                        digest = self._digest_for(session_id, settings, now)
+                    else:
+                        digest = digests.get(session_id)
+                    if digest is not None and alert_logic.digest_update_rule(
+                        digest,
+                        key,
+                        {
+                            "currency": name,
+                            "type": price_type,
+                            "condition": rule["condition"],
+                            "threshold": rule["threshold"],
+                        },
+                        price,
+                        now,
+                        create=bool(kind),
+                    ):
+                        is_changed = True
+                elif kind:
+                    outbox.setdefault(session_id, []).append(
+                        alert_logic.format_rule_message(
+                            kind, name, type_name, rule, price, base
+                        )
                     )
-                except Exception as e:
-                    logger.error(f"消息推送失败: {e}")
 
         # 所有规则遍历完毕后统一保存一次
         if is_changed:
             await self.save_data()
 
+    async def _process_volatility(
+        self, rates: list, now: datetime, outbox: dict[str, list[str]]
+    ):
+        """记录近期明细、计算窗口涨跌幅、切换加速模式并识别转折。"""
+        params = self._alert_params()
+        interest = self._currency_interest(rates)
+        ticks_all = self.data.setdefault("recent_ticks", {})
+        vstates = self.data.setdefault("volatility_state", {})
+
+        for name, sessions in interest.items():
+            rate = self._find_rate_by_currency(rates, name)
+            if not rate:
+                continue
+            try:
+                buy = float(rate.get("foreignBuy", 0))
+                sell = float(rate.get("foreignSell", 0))
+            except (TypeError, ValueError):
+                continue
+            if buy <= 0 or sell <= 0:
+                continue
+
+            publish = (
+                f"{rate.get('publishDate', '')} {rate.get('publishTime', '')}"
+            ).strip()
+            ticks = ticks_all.setdefault(name, [])
+            # 牌价未重新发布时不追加明细，也不参与转折判断
+            appended = alert_logic.append_tick(ticks, now, buy, sell, publish)
+
+            vstate = vstates.setdefault(name, alert_logic.new_volatility_state())
+            for key, value in alert_logic.new_volatility_state().items():
+                vstate.setdefault(key, value)
+
+            pct_buy, pct_sell = alert_logic.window_change(
+                ticks, now, params["window_minutes"]
+            )
+            change_type, change = (
+                ("buy", pct_buy) if abs(pct_buy) > abs(pct_sell) else ("sell", pct_sell)
+            )
+            vstate["change_pct"] = round(change, 4)
+            vstate["change_type"] = change_type
+
+            subscribers = {
+                sid: types
+                for sid, types in sessions.items()
+                if self._notify_for(sid)["volatility"]
+            }
+            event = alert_logic.update_mode(
+                vstate, abs(change), now, params, bool(subscribers)
+            )
+
+            turns = {}
+            if appended:
+                for ptype, price in (("buy", buy), ("sell", sell)):
+                    turn = alert_logic.update_zigzag(
+                        vstate.setdefault(ptype, {}),
+                        price,
+                        now,
+                        params["reversal_pct"],
+                    )
+                    if turn:
+                        turns[ptype] = turn
+
+            report_turns = turns and vstate["mode"] == "fast"
+            if not event and not report_turns:
+                continue
+
+            type_label = alert_logic.PRICE_TYPE_NAMES[change_type]
+            for session_id, types in subscribers.items():
+                lines = []
+                if event == "enter":
+                    lines.append(
+                        f"波动提醒: {name} {params['window_minutes']} 分钟内{type_label} "
+                        f"{alert_logic.fmt_pct(change)}，检查频率提高到每 "
+                        f"{params['fast_interval_minutes']} 分钟（最长 "
+                        f"{params['max_fast_minutes']} 分钟）"
+                    )
+                elif event == "exit":
+                    lines.append(f"波动提醒: {name} 波动趋缓，恢复常规检查频率")
+                elif event == "timeout":
+                    lines.append(
+                        f"波动提醒: {name} 加速已满 {params['max_fast_minutes']} 分钟，"
+                        f"恢复常规检查频率"
+                    )
+                if report_turns:
+                    for ptype in ("sell", "buy"):
+                        if ptype in turns and (not types or ptype in types):
+                            lines.append(
+                                alert_logic.format_turn(
+                                    name,
+                                    alert_logic.PRICE_TYPE_NAMES[ptype],
+                                    turns[ptype],
+                                )
+                            )
+                if not lines:
+                    continue
+
+                settings = self._notify_for(session_id)
+                if alert_logic.quiet_active(settings, now):
+                    digest = self._digest_for(session_id, settings, now)
+                    for line in lines:
+                        alert_logic.digest_add_event(
+                            digest, now, line.split(": ", 1)[-1]
+                        )
+                else:
+                    outbox.setdefault(session_id, []).extend(lines)
+
+        # 已无人关注的币种不再保留明细与状态
+        for name in [key for key in ticks_all if key not in interest]:
+            del ticks_all[name]
+        for name in [key for key in vstates if key not in interest]:
+            del vstates[name]
+
+        await self.save_data()
+
+    async def _deliver_outbox(self, outbox: dict[str, list[str]]):
+        """发送本次检查产生的提醒；开启防刷屏的会话合并为一条消息。"""
+        for session_id, messages in outbox.items():
+            if not messages:
+                continue
+            settings = self._notify_for(session_id)
+            chunks = ["\n\n".join(messages)] if settings["anti_spam"] else messages
+            for text in chunks:
+                logger.info(f"触发推送给 {session_id}: {text}")
+                try:
+                    await self.context.send_message(
+                        session_id, MessageChain(chain=[Plain(text)])
+                    )
+                except Exception as e:
+                    logger.error(f"消息推送失败: {e}")
+
+    def _price_lookup(self, rates: list):
+        """返回 price_of(currency, type)，供汇总消息查询当前价。"""
+
+        def price_of(currency, price_type):
+            if not rates or not currency:
+                return None
+            rate = self._find_rate_by_currency(rates, currency)
+            if not rate:
+                return None
+            field = self._PRICE_TYPE_MAP.get(price_type, ("foreignSell", ""))[0]
+            try:
+                value = float(rate.get(field, 0))
+            except (TypeError, ValueError):
+                return None
+            return value if value > 0 else None
+
+        return price_of
+
+    async def _flush_digests(self, rates: list, now: datetime):
+        """免打扰结束（或被关闭）后，把暂存的提醒合并成一条汇总发出。"""
+        digests = self.data.get("pending_digest") or {}
+        if not digests:
+            return
+        price_of = self._price_lookup(rates)
+        changed = False
+        for session_id in list(digests):
+            if alert_logic.quiet_active(self._notify_for(session_id), now):
+                continue
+            digest = digests.pop(session_id)
+            changed = True
+            if alert_logic.digest_is_empty(digest):
+                continue
+            text = alert_logic.format_digest(digest, price_of)
+            logger.info(f"免打扰汇总推送给 {session_id}")
+            try:
+                await self.context.send_message(
+                    session_id, MessageChain(chain=[Plain(text)])
+                )
+            except Exception as e:
+                logger.error(f"免打扰汇总推送失败 ({session_id}): {e}")
+        if changed:
+            await self.save_data()
+
+    def _next_digest_time(self, now: datetime) -> datetime | None:
+        """最近一个有暂存提醒的会话结束免打扰的时间。"""
+        times = []
+        for session_id in self.data.get("pending_digest") or {}:
+            settings = self._notify_for(session_id)
+            if not alert_logic.quiet_active(settings, now):
+                continue
+            end = alert_logic.next_quiet_end(now, settings["quiet_end"])
+            if end:
+                times.append(end)
+        return min(times) if times else None
+
     async def monitor_loop(self):
+        # 下一次 cron 定时检查的时间；None 表示下一轮按定时检查处理
+        next_cron: datetime | None = None
         while True:
             try:
+                now = datetime.now()
+                # 到达 cron 时间为定时检查，其余为加速检查或汇总检查
+                is_cron_tick = next_cron is None or now >= next_cron - timedelta(
+                    seconds=1
+                )
                 rates = await self.fetch_exchange_rates()
 
                 if rates:
-                    # 采集汇率曲线数据
-                    await self._collect_chart_data(rates)
+                    outbox: dict[str, list[str]] = {}
+                    # 走势图数据只在定时检查时采集，加速期间的数据不影响曲线
+                    if is_cron_tick:
+                        await self._collect_chart_data(rates)
                     # 更新监控币种的最高最低价
                     await self._update_price_extremes(rates)
-                    # 检查阈值并推送通知
-                    await self._check_and_notify_monitors(rates)
+                    # 近期明细、加速模式与转折识别
+                    await self._process_volatility(rates, now, outbox)
+                    # 检查阈值
+                    await self._check_and_notify_monitors(rates, now, outbox)
+                    await self._deliver_outbox(outbox)
+                await self._flush_digests(rates, now)
 
                 # 无论 rates/monitors 是否为空，都必须执行休眠
                 cron_expr = self.data.get("cron", "*/30 * * * *")
@@ -986,16 +1504,28 @@ class ICBCExchangeRatePlugin(Star):
                     cron_expr = "*/30 * * * *"
 
                 now = datetime.now()
-                cron = croniter.croniter(cron_expr, now)
-                next_time = cron.get_next(datetime)
-                sleep_seconds = (next_time - now).total_seconds()
+                if is_cron_tick or next_cron is None or next_cron <= now:
+                    next_cron = croniter.croniter(cron_expr, now).get_next(datetime)
+                wake_at = next_cron
+                # 获取失败时不按加速间隔重试，避免接口异常时请求更密集
+                if rates and self._any_fast():
+                    fast_at = now + timedelta(
+                        minutes=self._alert_params()["fast_interval_minutes"]
+                    )
+                    wake_at = min(wake_at, fast_at)
+                digest_at = self._next_digest_time(now)
+                if digest_at:
+                    # 多留 2 秒，避免提前几毫秒醒来时仍处于免打扰而多请求一次
+                    wake_at = min(wake_at, digest_at + timedelta(seconds=2))
 
-                sleep_seconds = max(sleep_seconds, 1)
+                sleep_seconds = max((wake_at - now).total_seconds(), 1)
                 try:
                     await asyncio.wait_for(
                         self._monitor_wakeup.wait(), timeout=sleep_seconds
                     )
                     self._monitor_wakeup.clear()
+                    # 配置变更后立即按完整流程检查一次
+                    next_cron = None
                 except asyncio.TimeoutError:
                     pass
 
@@ -1102,8 +1632,53 @@ class ICBCExchangeRatePlugin(Star):
                     name: len(items) for name, items in chart_data.items()
                 },
                 "price_extremes": self.data.get("price_extremes", {}),
+                **self._alert_state(sessions),
             }
         )
+
+    def _alert_state(self, sessions: list[str]) -> dict:
+        """提醒设置页所需的数据：会话开关、全局参数与各币种波动状态。"""
+        now = datetime.now()
+        stored = self.data.get("notify_settings") or {}
+        targets = sorted(set(sessions) | {k for k in stored if isinstance(k, str)})
+        notify = {sid: self._notify_for(sid) for sid in targets}
+        specs = {
+            key: {
+                "min": spec[1],
+                "max": spec[2],
+                "integer": spec[3],
+                "label": spec[4],
+                "unit": spec[5],
+            }
+            for key, spec in alert_logic.ALERT_PARAM_SPECS.items()
+        }
+        volatility = {
+            name: {
+                "mode": item.get("mode", "normal"),
+                "since": item.get("since", ""),
+                "change_pct": item.get("change_pct", 0),
+                "change_type": item.get("change_type", "sell"),
+            }
+            for name, item in (self.data.get("volatility_state") or {}).items()
+            if isinstance(item, dict)
+        }
+        digests = self.data.get("pending_digest") or {}
+        return {
+            "notify_settings": notify,
+            "notify_defaults": dict(alert_logic.DEFAULT_NOTIFY_SETTINGS),
+            "alert_params": self._alert_params(),
+            "alert_param_specs": specs,
+            "volatility_state": volatility,
+            "quiet_active": {
+                sid: alert_logic.quiet_active(value, now)
+                for sid, value in notify.items()
+            },
+            "pending_digest": {
+                sid: len(item.get("rules") or {}) + len(item.get("events") or [])
+                for sid, item in digests.items()
+                if isinstance(item, dict)
+            },
+        }
 
     async def _get_umo_display_names(self) -> dict[str, str]:
         """返回插件记录的会话与 AstrBot UMO 别名，名称可能为空字符串。
@@ -1628,6 +2203,28 @@ class ICBCExchangeRatePlugin(Star):
             self.data.setdefault("chart_auto_send", {})[session_id] = enabled
             changed.append("自动推送开关")
 
+        if "alert_params" in payload:
+            try:
+                merged = alert_logic.validate_params_patch(
+                    self._alert_params(), payload.get("alert_params")
+                )
+            except ValueError as e:
+                return error_response(str(e))
+            self.data["alert_params"] = merged
+            changed.append("提醒参数")
+
+        if "notify" in payload:
+            session_id = str(payload.get("session_id", "")).strip()
+            if not session_id:
+                return error_response("缺少会话标识。")
+            try:
+                clean = alert_logic.validate_notify_patch(payload.get("notify"))
+            except ValueError as e:
+                return error_response(str(e))
+            store = self.data.setdefault("notify_settings", {})
+            store[session_id] = {**(store.get(session_id) or {}), **clean}
+            changed.append("提醒设置")
+
         if not changed:
             return error_response("没有需要保存的设置项。")
 
@@ -1640,5 +2237,10 @@ class ICBCExchangeRatePlugin(Star):
                 "chart_cron": self.data.get("chart_cron", ""),
                 "chart_cron_by_session": self.data.get("chart_cron_by_session", {}),
                 "chart_auto_send": self.data.get("chart_auto_send", {}),
+                "notify_settings": {
+                    sid: self._notify_for(sid)
+                    for sid in (self.data.get("notify_settings") or {})
+                },
+                "alert_params": self._alert_params(),
             }
         )

@@ -35,6 +35,7 @@
       <button class="tab is-active" role="tab" aria-selected="true" data-panel="panel-rates">实时牌价</button>
       <button class="tab" role="tab" aria-selected="false" data-panel="panel-monitors">监控规则</button>
       <button class="tab" role="tab" aria-selected="false" data-panel="panel-charts">曲线追踪</button>
+      <button class="tab" role="tab" aria-selected="false" data-panel="panel-alerts">提醒设置</button>
     </nav>
 
     <section id="panel-rates" class="panel is-active" role="tabpanel">
@@ -184,6 +185,51 @@
         <canvas id="chart-canvas" width="960" height="360" role="img" aria-label="汇率走势图"></canvas>
         <p id="chart-empty" class="empty" hidden>点击上方币种查看走势</p>
       </div>
+    </section>
+
+    <section id="panel-alerts" class="panel" role="tabpanel" hidden>
+      <div class="panel-head">
+        <h2>提醒设置</h2>
+        <div class="panel-head-tools">
+          <span id="alerts-count" class="hint"></span>
+          <label class="switch">
+            <input id="alerts-only-current" type="checkbox">
+            <span>仅看当前会话</span>
+          </label>
+        </div>
+      </div>
+
+      <form id="params-form" class="params-form">
+        <div class="param-group">
+          <span class="param-group-title">防刷屏</span>
+          <div class="param-fields" data-param-group="anti_spam"></div>
+        </div>
+        <div class="param-group">
+          <span class="param-group-title">波动加速</span>
+          <div class="param-fields" data-param-group="volatility"></div>
+        </div>
+        <div class="params-actions">
+          <button class="btn btn-primary btn-mini" type="submit">保存参数</button>
+        </div>
+      </form>
+
+      <div class="table-wrap">
+        <table class="grid grid-charts grid-alerts">
+          <thead>
+            <tr>
+              <th scope="col">会话</th>
+              <th scope="col">防刷屏</th>
+              <th scope="col">重复提醒</th>
+              <th scope="col">免打扰</th>
+              <th scope="col">时段</th>
+              <th scope="col">波动提醒</th>
+              <th scope="col">状态</th>
+            </tr>
+          </thead>
+          <tbody id="alerts-body"></tbody>
+        </table>
+      </div>
+      <p id="alerts-empty" class="empty" hidden>还没有任何会话</p>
     </section>
 
     <div id="cron-dialog" class="modal" role="dialog" aria-modal="true" aria-labelledby="cron-title" hidden>
