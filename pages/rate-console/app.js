@@ -97,24 +97,25 @@
     alertsEmpty: $("#alerts-empty"),
     alertsCount: $("#alerts-count"),
     alertsOnlyCurrent: $("#alerts-only-current"),
+    tip: $("#tip"),
     toast: $("#toast"),
   };
 
-  /** 提醒参数在页面上的分组与名称，单位与取值范围由后端下发。 */
+  /** 提醒参数在页面上的分组、名称与说明，单位与取值范围由后端下发。 */
   const PARAM_GROUPS = {
     anti_spam: [
-      ["rearm_pct", "回落缓冲"],
-      ["step_pct", "再提醒步长"],
+      ["rearm_pct", "回落缓冲", "规则触发后，价格需回到阈值另一侧，并超出阈值的这个比例，才会重新进入待提醒状态，避免在阈值附近来回波动时反复提醒。"],
+      ["step_pct", "再提醒步长", "越线期间，价格较上次提醒时继续创新低或新高达到这个比例时，再提醒一次。"],
     ],
     volatility: [
-      ["window_minutes", "统计窗口"],
-      ["trigger_pct", "加速阈值"],
-      ["exit_pct", "恢复阈值"],
-      ["exit_checks", "恢复确认"],
-      ["fast_interval_minutes", "加速间隔"],
-      ["max_fast_minutes", "最长加速"],
-      ["cooldown_minutes", "冷却时间"],
-      ["reversal_pct", "转折幅度"],
+      ["window_minutes", "统计窗口", "计算涨跌幅的时间范围：用窗口起点的价格与最新价格比较。"],
+      ["trigger_pct", "加速阈值", "窗口内涨跌幅达到该值时，临时把检查间隔缩短为加速间隔。"],
+      ["exit_pct", "恢复阈值", "加速期间涨跌幅低于该值视为波动平息，必须小于加速阈值。"],
+      ["exit_checks", "恢复确认", "涨跌幅连续低于恢复阈值达到该次数后，恢复常规检查频率。"],
+      ["fast_interval_minutes", "加速间隔", "加速期间的检查间隔。最短 3 分钟，避免触发工商银行接口风控。"],
+      ["max_fast_minutes", "最长加速", "单次加速最多持续的时长，到时自动恢复常规检查频率。"],
+      ["cooldown_minutes", "冷却时间", "加速结束后在该时长内不再进入加速，防止连续多轮高频请求。"],
+      ["reversal_pct", "转折幅度", "加速期间，价格从高点回落或从低点回升达到该比例时，发送见顶回落或见底回升提醒。"],
     ],
   };
 
@@ -808,13 +809,14 @@
       const box = el.paramsForm.querySelector(`[data-param-group="${group}"]`);
       if (!box) return;
       box.innerHTML = items
-        .map(([key, label]) => {
+        .map(([key, label, tip]) => {
           const spec = state.alertParamSpecs[key];
           if (!spec) return "";
           const value = state.alertParams[key] ?? "";
+          const tipText = `${tip}取值范围 ${spec.min} ~ ${spec.max} ${spec.unit}。`;
           return `
-          <label class="field param-field" title="${escapeAttr(`${spec.min} ~ ${spec.max} ${spec.unit}`)}">
-            <span>${escapeHtml(label)}</span>
+          <label class="field param-field">
+            <span>${escapeHtml(label)}<span class="help" tabindex="0" aria-label="说明" data-tip="${escapeAttr(tipText)}">?</span></span>
             <span class="field-inline">
               <input type="number" data-param="${escapeAttr(key)}" value="${escapeAttr(value)}" min="${spec.min}" max="${spec.max}" step="${spec.integer ? "1" : "0.01"}" required>
               <small class="field-hint is-empty">${escapeHtml(spec.unit)}</small>
@@ -1213,6 +1215,41 @@
   el.chartsOnlyCurrent.addEventListener("change", () => {
     setOnlyCurrent(el.chartsOnlyCurrent.checked);
   });
+
+  // 问号说明：用共享的 fixed 浮层显示，避免被表格容器的滚动区域裁切
+  function showTip(target) {
+    el.tip.textContent = target.dataset.tip;
+    el.tip.hidden = false;
+    const rect = target.getBoundingClientRect();
+    const box = el.tip.getBoundingClientRect();
+    const left = Math.min(
+      Math.max(8, rect.left + rect.width / 2 - box.width / 2),
+      window.innerWidth - box.width - 8,
+    );
+    // 上方空间不足时显示在下方
+    const top = rect.top - box.height - 8 >= 0 ? rect.top - box.height - 8 : rect.bottom + 8;
+    el.tip.style.left = `${left}px`;
+    el.tip.style.top = `${top}px`;
+  }
+
+  document.addEventListener("mouseover", (event) => {
+    const target = event.target.closest("[data-tip]");
+    if (target) showTip(target);
+  });
+  document.addEventListener("mouseout", (event) => {
+    const target = event.target.closest("[data-tip]");
+    if (target && !target.contains(event.relatedTarget)) el.tip.hidden = true;
+  });
+  document.addEventListener("focusin", (event) => {
+    const target = event.target.closest("[data-tip]");
+    if (target) showTip(target);
+  });
+  document.addEventListener("focusout", (event) => {
+    if (event.target.closest("[data-tip]")) el.tip.hidden = true;
+  });
+  window.addEventListener("scroll", () => {
+    el.tip.hidden = true;
+  }, true);
 
   document.querySelectorAll(".tab").forEach((tab) => {
     tab.addEventListener("click", () => activateTab(tab.dataset.panel));

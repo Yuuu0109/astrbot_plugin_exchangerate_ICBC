@@ -3,6 +3,8 @@
 本模块不依赖 AstrBot，所有函数只操作传入的字典与数值，便于单独测试。
 """
 
+import math
+import re
 from datetime import datetime, time, timedelta
 
 TIME_FMT = "%Y-%m-%d %H:%M:%S"
@@ -98,7 +100,7 @@ def effective_notify(raw) -> dict:
         hours = float(raw.get("repeat_hours", result["repeat_hours"]))
         if 0 <= hours <= 72:
             result["repeat_hours"] = hours
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         pass
     if parse_quiet_range(f"{raw.get('quiet_start', '')}-{raw.get('quiet_end', '')}"):
         result["quiet_start"] = parse_hhmm(raw["quiet_start"]).strftime("%H:%M")
@@ -115,8 +117,13 @@ def validate_notify_patch(patch: dict) -> dict:
         if key in patch:
             clean[key] = bool(patch[key])
     if "repeat_hours" in patch:
+        # bool 是 int 的子类，float(True) 会变成 1.0，必须在转换前拒绝
+        if isinstance(patch["repeat_hours"], bool):
+            raise ValueError("重复提醒间隔必须是数字。")
         try:
             hours = float(patch["repeat_hours"])
+        except OverflowError:
+            raise ValueError("重复提醒间隔应在 0 到 72 小时之间。") from None
         except (TypeError, ValueError):
             raise ValueError("重复提醒间隔必须是数字。") from None
         if not 0 <= hours <= 72:
@@ -588,3 +595,831 @@ def format_turn(name: str, type_name: str, turn: dict) -> str:
         f"（{short_time(turn.get('from_time'))}）至 {fmt_price(turn['to'])}，"
         f"{fmt_pct(turn['pct'])}"
     )
+
+
+# ---------- 提醒设置菜单 ----------
+
+# 会话级快捷预设：只调整 notify_settings，不改动全局 alert_params
+NOTIFY_PRESETS: dict[str, dict] = {
+    # 保留会话当前免打扰时段（默认 23:00-08:00）
+    "安静": {
+        "anti_spam": True,
+        "repeat_hours": 0,
+        "quiet_enabled": True,
+        "volatility": False,
+    },
+    "默认": {
+        "anti_spam": True,
+        "repeat_hours": 0,
+        "quiet_enabled": False,
+        "volatility": False,
+    },
+    "高频": {
+        "anti_spam": True,
+        "repeat_hours": 2,
+        "quiet_enabled": False,
+        "volatility": True,
+    },
+}
+
+# 菜单里直接回复 2 时按这个序列轮换重复提醒间隔
+REPEAT_CYCLE = (0, 2, 4, 8)
+
+_MENU_EXIT_WORDS = ("0", "退出", "取消", "q", "quit", "exit")
+_MENU_SWITCH_ON = ("on", "开", "开启")
+_MENU_SWITCH_OFF = ("off", "关", "关闭")
+
+
+def resolve_preset(name: str) -> tuple[str, dict] | None:
+    """按预设名取出一份可安全修改的补丁副本；未匹配时返回 None。"""
+    key = name.strip() if isinstance(name, str) else ""
+    if key in NOTIFY_PRESETS:
+        return key, dict(NOTIFY_PRESETS[key])
+    return None
+
+
+def _menu_switch(text: str) -> bool | None:
+    """解析菜单里的 on/off/开/关，无法识别时返回 None。"""
+    value = text.strip().lower() if isinstance(text, str) else ""
+    if value in _MENU_SWITCH_ON:
+        return True
+    if value in _MENU_SWITCH_OFF:
+        return False
+    return None
+
+
+def _menu_error(message: str) -> dict:
+    return {"action": "error", "message": message}
+
+
+def format_alert_menu(
+    settings: dict,
+    *,
+    quiet_now: bool = False,
+    pending_count: int = 0,
+    fast_currencies: list[str] | None = None,
+    feedback: str = "",
+) -> str:
+    """渲染提醒设置菜单，供 /icbc_set 与交互式多轮菜单使用。"""
+    current = effective_notify(settings)
+    lines: list[str] = []
+    if feedback:
+        lines.append(feedback)
+        lines.append("")
+
+    status: list[str] = []
+    if quiet_now:
+        status.append("免打扰中")
+    try:
+        pending = int(pending_count)
+    except (TypeError, ValueError):
+        pending = 0
+    if pending > 0:
+        status.append(f"待汇总 {pending} 条")
+    fast_names = [
+        str(name).strip()
+        for name in (fast_currencies or [])
+        if str(name).strip()
+    ]
+    if fast_names:
+        status.append("加速中：" + "、".join(fast_names))
+    if status:
+        lines.append("当前：" + " · ".join(status))
+        lines.append("")
+
+    lines.append("提醒设置（回复序号修改，0 退出）：")
+    lines.append(f"1. 防刷屏：{'已开启' if current['anti_spam'] else '已关闭'}")
+
+    repeat = current["repeat_hours"]
+    repeat_text = f"每 {repeat:g} 小时" if repeat else "关闭"
+    repeat_line = f'2. 重复提醒：{repeat_text}（回复 2 轮换，或 "2 4" 设间隔）'
+    if not current["anti_spam"]:
+        repeat_line += "，防刷屏关闭时不生效"
+    lines.append(repeat_line)
+
+    quiet_label = "已开启" if current["quiet_enabled"] else "已关闭"
+    quiet_action = "关闭" if current["quiet_enabled"] else "开启"
+    lines.append(
+        f"3. 免打扰：{quiet_label} · "
+        f"{current['quiet_start']}-{current['quiet_end']}"
+        f'（回复 3 {quiet_action}，或 "3 22:30-07:30" 改时段）'
+    )
+    lines.append(f"4. 波动提醒：{'已开启' if current['volatility'] else '已关闭'}")
+    lines.append('5. 快捷预设：回复 "5 安静" / "5 默认" / "5 高频"')
+    lines.append("   （安静=防刷屏+免打扰｜默认=仅防刷屏｜高频=防刷屏+波动+2h重复）")
+    lines.append("6. 查看波动状态")
+    lines.append("0. 退出")
+    return "\n".join(lines)
+
+
+def parse_menu_action(text: str, current_settings: dict) -> dict:
+    """把菜单里的一行输入解析成统一的操作字典。
+
+    返回值中的 action 为 exit、patch、vol_status 或 error。
+    """
+    raw = text.strip() if isinstance(text, str) else ""
+    current = effective_notify(current_settings)
+    if not raw:
+        return _menu_error("请输入序号选择需要修改的设置项，回复 0 退出。")
+    if raw.startswith("/"):
+        return {"action": "exit", "reason": "command"}
+    if raw.lower() in _MENU_EXIT_WORDS:
+        return {"action": "exit", "reason": "user"}
+
+    preset = resolve_preset(raw)
+    if preset is not None:
+        name, patch = preset
+        return {
+            "action": "patch",
+            "patch": patch,
+            "summary": f"已切换为「{name}」预设。",
+        }
+
+    parts = raw.split(maxsplit=1)
+    head = parts[0]
+    arg = parts[1].strip() if len(parts) > 1 else ""
+
+    if head == "1":
+        enabled = _menu_switch(arg) if arg else not current["anti_spam"]
+        if enabled is None:
+            return _menu_error('1 的用法：回复 1 切换防刷屏，或回复 1 on / "1 off"。')
+        return {
+            "action": "patch",
+            "patch": {"anti_spam": enabled},
+            "summary": "已开启防刷屏。" if enabled else "已关闭防刷屏。",
+        }
+
+    if head == "2":
+        if arg:
+            try:
+                patch = validate_notify_patch({"repeat_hours": arg})
+            except ValueError as e:
+                return _menu_error(str(e))
+        else:
+            try:
+                current_hours = float(current["repeat_hours"])
+            except (TypeError, ValueError):
+                current_hours = -1.0
+            index = -1
+            for position, value in enumerate(REPEAT_CYCLE):
+                if abs(float(value) - current_hours) < 1e-9:
+                    index = position
+                    break
+            # 不在序列中或已是最后一个时回到 0（关闭）
+            if 0 <= index < len(REPEAT_CYCLE) - 1:
+                next_hours = REPEAT_CYCLE[index + 1]
+            else:
+                next_hours = REPEAT_CYCLE[0]
+            patch = {"repeat_hours": float(next_hours)}
+        hours = patch["repeat_hours"]
+        summary = (
+            "重复提醒已关闭。"
+            if not hours
+            else f"重复提醒已改为每 {hours:g} 小时。"
+        )
+        return {"action": "patch", "patch": patch, "summary": summary}
+
+    if head == "3":
+        if arg:
+            quiet_range = parse_quiet_range(arg)
+            if quiet_range is not None:
+                start, end = quiet_range
+                return {
+                    "action": "patch",
+                    "patch": {
+                        "quiet_enabled": True,
+                        "quiet_start": start,
+                        "quiet_end": end,
+                    },
+                    "summary": f"免打扰时段已改为 {start}-{end}。",
+                }
+            toggle = _menu_switch(arg)
+            if toggle is None:
+                return _menu_error(
+                    '3 的用法：回复 3 开关，或回复 "3 22:30-07:30" 修改时段。'
+                )
+            return {
+                "action": "patch",
+                "patch": {"quiet_enabled": toggle},
+                "summary": "已开启免打扰。" if toggle else "已关闭免打扰。",
+            }
+        enabled = not current["quiet_enabled"]
+        return {
+            "action": "patch",
+            "patch": {"quiet_enabled": enabled},
+            "summary": "已开启免打扰。" if enabled else "已关闭免打扰。",
+        }
+
+    if head == "4":
+        enabled = _menu_switch(arg) if arg else not current["volatility"]
+        if enabled is None:
+            return _menu_error('4 的用法：回复 4 切换波动提醒，或回复 4 on / "4 off"。')
+        return {
+            "action": "patch",
+            "patch": {"volatility": enabled},
+            "summary": "已开启波动提醒。" if enabled else "已关闭波动提醒。",
+        }
+
+    if head == "5":
+        preset = resolve_preset(arg) if arg else None
+        if preset is None:
+            names = " / ".join(NOTIFY_PRESETS)
+            return _menu_error(
+                f'5 的用法：回复 "5 预设名"，可用预设：{names}。'
+            )
+        name, patch = preset
+        return {
+            "action": "patch",
+            "patch": patch,
+            "summary": f"已切换为「{name}」预设。",
+        }
+
+    if head == "6":
+        return {"action": "vol_status"}
+
+    return _menu_error(
+        f"无法识别的输入：{raw}。请回复 0-6 之间的序号修改设置，回复 0 退出。"
+    )
+
+
+# ---------- 大模型提醒工具的参数解析 ----------
+
+_LLM_SWITCH_ON = ("on", "开启", "开", "true", "1")
+_LLM_SWITCH_OFF = ("off", "关闭", "关", "false", "0")
+
+
+def parse_switch_value(value) -> bool | None:
+    """把大模型工具传入的开关值转成布尔值；无法识别时抛出 ValueError。"""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    if not text:
+        return None
+    if text in _LLM_SWITCH_ON:
+        return True
+    if text in _LLM_SWITCH_OFF:
+        return False
+    raise ValueError(f"无法识别的开关值：{value}，请使用 on 或 off。")
+
+
+def describe_notify_patch(patch: dict) -> str:
+    """把一组提醒设置补丁描述成简短的中文摘要。"""
+    parts: list[str] = []
+    if "anti_spam" in patch:
+        parts.append("防刷屏已开启" if patch["anti_spam"] else "防刷屏已关闭")
+    if "repeat_hours" in patch:
+        hours = patch["repeat_hours"]
+        parts.append("重复提醒已关闭" if not hours else f"重复提醒改为每 {hours:g} 小时")
+    if "quiet_enabled" in patch:
+        parts.append("免打扰已开启" if patch["quiet_enabled"] else "免打扰已关闭")
+    if "quiet_start" in patch:
+        parts.append(
+            f"免打扰时段改为 {patch.get('quiet_start')}-{patch.get('quiet_end')}"
+        )
+        if "quiet_enabled" not in patch:
+            parts.append("未改动免打扰开关")
+    if "volatility" in patch:
+        parts.append("波动提醒已开启" if patch["volatility"] else "波动提醒已关闭")
+    return "；".join(parts)
+
+
+def _is_given(value) -> bool:
+    """判断大模型工具的参数是否真的传了值；空字符串与 None 视为未传。"""
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return value.strip() != ""
+    return True
+
+
+def build_llm_notify_patch(
+    *,
+    preset="",
+    anti_spam="",
+    repeat_hours="",
+    quiet_enabled="",
+    quiet_range="",
+    volatility="",
+) -> tuple[dict, str]:
+    """把大模型工具参数解析成校验后的提醒设置补丁与摘要。
+
+    留空的参数一律不修改；传了 preset 时先应用预设，再叠加显式参数。
+    `quiet_range` 只改起止时间，是否开启免打扰仍由显式 `quiet_enabled`
+    或 `preset` 决定，避免「只改时段」意外打开本来关闭的免打扰。
+    """
+    patch: dict = {}
+    head = ""
+    preset_name = preset.strip() if isinstance(preset, str) else ""
+    if preset_name:
+        resolved = resolve_preset(preset_name)
+        if resolved is None:
+            names = " / ".join(NOTIFY_PRESETS)
+            raise ValueError(f"未知预设：{preset_name}，可用预设：{names}。")
+        head = f"已应用「{resolved[0]}」预设"
+        patch.update(resolved[1])
+
+    if _is_given(anti_spam):
+        patch["anti_spam"] = parse_switch_value(anti_spam)
+    if _is_given(volatility):
+        patch["volatility"] = parse_switch_value(volatility)
+    if _is_given(repeat_hours):
+        patch["repeat_hours"] = repeat_hours
+    if _is_given(quiet_enabled):
+        patch["quiet_enabled"] = parse_switch_value(quiet_enabled)
+    if _is_given(quiet_range):
+        range_value = parse_quiet_range(str(quiet_range).strip())
+        if range_value is None:
+            raise ValueError(
+                "免打扰时段格式应为 HH:MM-HH:MM，例如 22:30-07:30，且起止不能相同。"
+            )
+        patch["quiet_start"], patch["quiet_end"] = range_value
+
+    if not patch:
+        raise ValueError("未指定需要修改的提醒设置项。")
+
+    clean = validate_notify_patch(patch)
+    summary = describe_notify_patch(clean)
+    if head:
+        summary = f"{head}；{summary}" if summary else f"{head}。"
+    return clean, summary
+
+
+# ---------- 扩展大模型工具的纯参数校验 ----------
+
+_PRICE_TYPE_ALIASES = {
+    "sell": "sell",
+    "购汇": "sell",
+    "购汇价": "sell",
+    "现汇卖出": "sell",
+    "现汇卖出价": "sell",
+    "foreignsell": "sell",
+    "buy": "buy",
+    "结汇": "buy",
+    "结汇价": "buy",
+    "现汇买入": "buy",
+    "现汇买入价": "buy",
+    "foreignbuy": "buy",
+}
+
+_CONDITION_ALIASES = {
+    "高于": "高于",
+    "大于": "高于",
+    ">": "高于",
+    "above": "高于",
+    "gt": "高于",
+    "低于": "低于",
+    "小于": "低于",
+    "<": "低于",
+    "below": "低于",
+    "lt": "低于",
+}
+
+
+def parse_price_type(raw, *, allow_empty: bool = False) -> str | None:
+    """解析价格类型，返回 'sell'（购汇价）或 'buy'（结汇价）。"""
+    if not _is_given(raw):
+        if allow_empty:
+            return None
+        raise ValueError("请指定价格类型：购汇价（sell）或 结汇价（buy）。")
+    key = str(raw).strip().lower()
+    mapped = _PRICE_TYPE_ALIASES.get(key)
+    if mapped is None:
+        raise ValueError(
+            f"无法识别的价格类型：{raw}，可选 购汇价（sell）或 结汇价（buy）。"
+        )
+    return mapped
+
+
+def parse_condition(raw, *, allow_empty: bool = False) -> str | None:
+    """解析监控触发条件，返回 '高于' 或 '低于'。"""
+    if not _is_given(raw):
+        if allow_empty:
+            return None
+        raise ValueError("请指定触发条件：高于 或 低于。")
+    key = str(raw).strip().lower()
+    mapped = _CONDITION_ALIASES.get(key)
+    if mapped is None:
+        raise ValueError(f"触发条件必须为「高于」或「低于」，当前为：{raw}。")
+    return mapped
+
+
+def parse_positive_threshold(raw) -> float:
+    """校验监控阈值必须为有限正数（拒绝布尔值、NaN、Inf 与非正数）。"""
+    if isinstance(raw, bool) or not _is_given(raw):
+        raise ValueError("请提供大于 0 的数值阈值。")
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        raise ValueError(f"阈值必须是数字，当前为：{raw}。") from None
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError("阈值必须是大于 0 的有限数值。")
+    return value
+
+
+def parse_query_scope(raw) -> str:
+    """解析查询范围：留空或 current 为当前会话，all 为全部已配置会话。"""
+    if not _is_given(raw):
+        return "current"
+    key = str(raw).strip().lower()
+    if key in ("current", "当前", "本会话", "session"):
+        return "current"
+    if key in ("all", "全部", "所有"):
+        return "all"
+    raise ValueError(f"未知查询范围：{raw}，可选 current（当前会话）或 all（全部会话）。")
+
+
+def resolve_alert_param_key(name: str) -> str:
+    """把中文参数名或英文键名解析为 ALERT_PARAM_SPECS 中的规范 key。"""
+    raw = str(name or "").strip()
+    if not raw:
+        raise ValueError("请提供参数名称。")
+    key = PARAM_ALIASES.get(raw, raw)
+    if key not in ALERT_PARAM_SPECS:
+        names = "、".join(PARAM_ALIASES)
+        raise ValueError(f"未知参数：{raw}。可用参数：{names}。")
+    return key
+
+
+def format_alert_params(params: dict) -> str:
+    """把全局防刷屏与波动参数格式化为易读多行文本。"""
+    lines = []
+    for key, spec in ALERT_PARAM_SPECS.items():
+        value = params.get(key, spec[0])
+        lines.append(f"- {spec[4]}（{key}）：{value:g} {spec[5]}（范围 {spec[1]:g}~{spec[2]:g}）")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# LLM 工具优先路由判定（纯逻辑，不依赖 AstrBot）
+# ---------------------------------------------------------------------------
+
+LLM_RATE_TOOL_HINT_MARKER = "[汇率工具指引]"
+
+_OTHER_BANK_CHINESE_KEYWORDS = (
+    "中国银行",
+    "中行",
+    "招商银行",
+    "招行",
+    "建设银行",
+    "建行",
+    "农业银行",
+    "农行",
+    "交通银行",
+    "交行",
+    "浦发",
+    "平安银行",
+    "中信银行",
+    "兴业银行",
+    "民生银行",
+    "光大银行",
+    "邮储",
+    "邮政储蓄",
+    "汇丰",
+    "花旗",
+    "渣打",
+    "广发银行",
+    "华夏银行",
+    "北京银行",
+    "上海银行",
+    "宁波银行",
+)
+
+_OTHER_BANK_ASCII_PATTERN = re.compile(
+    r"(?<![a-z0-9])(boc|cmb|ccb|abc|hsbc)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+
+_ICBC_EXPLICIT_PATTERN = re.compile(
+    r"工商银行|工行|(?<![a-z0-9])icbc(?:_[a-z0-9_]+)?(?![a-z0-9])",
+    re.IGNORECASE,
+)
+
+_ICBC_TOKEN_PATTERN = re.compile(
+    r"(?<![a-z0-9])icbc(?:_[a-z0-9_]+)?(?![a-z0-9])",
+    re.IGNORECASE,
+)
+
+_FX_STRONG_KEYWORDS = (
+    "汇率",
+    "外汇",
+    "牌价",
+    "购汇",
+    "结汇",
+    "现汇",
+    "现钞",
+    "换汇",
+    "结售汇",
+    "汇买",
+    "汇卖",
+    "钞买",
+    "钞卖",
+    "监控规则",
+    "防刷屏",
+    "波动加速",
+    "波动提醒",
+    "曲线追踪",
+    "定时推图",
+    "走势图推送",
+)
+
+_FX_CURRENCY_CHINESE_KEYWORDS = (
+    "美元",
+    "美金",
+    "美刀",
+    "日元",
+    "日币",
+    "欧元",
+    "港币",
+    "港元",
+    "英镑",
+    "澳元",
+    "澳大利亚元",
+    "加元",
+    "加拿大元",
+    "瑞郎",
+    "瑞士法郎",
+    "新元",
+    "新加坡元",
+    "新西兰元",
+    "纽元",
+    "韩元",
+    "韩国元",
+    "泰铢",
+    "泰国铢",
+    "澳门元",
+    "台币",
+    "新台币",
+    "卢布",
+    "林吉特",
+    "瑞尔",
+    "比索",
+    "兰特",
+    "里亚尔",
+    "迪拉姆",
+    "克朗",
+    "卢比",
+    "越南盾",
+)
+
+_FX_CURRENCY_ASCII_PATTERN = re.compile(
+    r"(?<![a-z0-9])("
+    r"usd|jpy|eur|hkd|gbp|aud|cad|chf|sgd|nzd|krw|thb|mop|twd|rub|myr"
+    r")(?![a-z0-9])",
+    re.IGNORECASE,
+)
+
+_FX_ACTION_KEYWORDS = (
+    "价",
+    "多少",
+    "查",
+    "看",
+    "换",
+    "买",
+    "卖",
+    "监控",
+    "提醒",
+    "规则",
+    "追踪",
+    "走势",
+    "曲线",
+    "图",
+    "高",
+    "低",
+    "涨",
+    "跌",
+    "波动",
+    "极值",
+    "报价",
+    "行情",
+    "折算",
+    "汇",
+    "几块",
+    "多少块",
+    "rate",
+    "price",
+    "buy",
+    "sell",
+    "alert",
+    "monitor",
+    "chart",
+)
+
+
+def _mentions_any_other_bank(text: str) -> bool:
+    """只要文本提及任何其他银行（即使同时提及工行）就返回 True。"""
+    if any(bank in text for bank in _OTHER_BANK_CHINESE_KEYWORDS):
+        return True
+    return bool(_OTHER_BANK_ASCII_PATTERN.search(text))
+
+
+def _mentions_other_bank_only(text: str) -> bool:
+    """用户明确指定了其他银行且未同时提及工行/ICBC 时返回 True。"""
+    if _ICBC_EXPLICIT_PATTERN.search(text):
+        return False
+    return _mentions_any_other_bank(text)
+
+
+def _mentions_currency(text: str, extra_currencies=()) -> bool:
+    """判断文本是否提及常见币种或插件已知币种（忽略长度小于 2 的短词以防误判）。"""
+    if any(cur in text for cur in _FX_CURRENCY_CHINESE_KEYWORDS):
+        return True
+    if _FX_CURRENCY_ASCII_PATTERN.search(text):
+        return True
+    for raw in extra_currencies or ():
+        token = str(raw or "").strip()
+        if len(token) < 2:
+            continue
+        if token.isascii():
+            if re.search(
+                rf"(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])",
+                text,
+                re.IGNORECASE,
+            ):
+                return True
+        elif token in text:
+            return True
+    return False
+
+
+def should_hint_icbc_tools(text: str, extra_currencies=()) -> bool:
+    """判断当前用户消息是否适合注入 icbc_* 工具优先路由指引。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    if _mentions_other_bank_only(raw):
+        return False
+    if _ICBC_TOKEN_PATTERN.search(raw):
+        return True
+    if any(kw in raw for kw in _FX_STRONG_KEYWORDS):
+        return True
+    if not _mentions_currency(raw, extra_currencies=extra_currencies):
+        return False
+    low = raw.lower()
+    return any(kw in low for kw in _FX_ACTION_KEYWORDS)
+
+
+def build_llm_tool_hint(active_tool_names) -> str:
+    """根据本次请求中实际激活的 icbc_* 工具，构造简短的优先调用指引。"""
+    names: list[str] = []
+    seen: set[str] = set()
+    for raw in active_tool_names or ():
+        name = str(raw or "").strip()
+        if name.startswith("icbc_") and name not in seen:
+            seen.add(name)
+            names.append(name)
+    if not names:
+        return ""
+
+    tool_list = "、".join(names)
+    if "icbc_query_rate" in seen:
+        return (
+            f"{LLM_RATE_TOOL_HINT_MARKER} 当前会话已启用本插件实时汇率工具（{tool_list}）。"
+            "当用户询问外汇实时汇率、购汇价、结汇价、现钞价或常用汇率汇总时，"
+            "除非用户明确指定其他银行，否则请直接调用 icbc_query_rate 获取实时牌价，"
+            "不要改用网页搜索（web_search / tavily）抓取银行网页，也不要声称取不到实时行情；"
+            "涉及汇率监控规则、曲线走势图或提醒设置时，请直接调用对应的 icbc_* 工具。"
+        )
+    return (
+        f"{LLM_RATE_TOOL_HINT_MARKER} 当前会话已启用本插件汇率管理工具（{tool_list}）。"
+        "当用户查询或修改汇率监控规则、曲线追踪、走势图或提醒设置时，"
+        "请优先直接调用上述 icbc_* 工具，不要臆测本地配置。"
+    )
+
+
+# AstrBot 内置网页搜索 / 网页抓取工具名（源自 astrbot/core/tools/web_search_tools.py）
+WEB_SEARCH_TOOL_NAMES = frozenset(
+    {
+        "web_search_baidu",
+        "web_search_tavily",
+        "tavily_extract_web_page",
+        "web_search_bocha",
+        "web_search_brave",
+        "web_search_firecrawl",
+        "firecrawl_extract_web_page",
+        "web_search_exa",
+        "exa_get_contents",
+        "web_search_anysearch",
+        "web_search_deepseek",
+        "deepseek_fetch_web_page",
+    }
+)
+
+_WEB_SEARCH_TOOL_ALIASES = frozenset(
+    {
+        "tavily_search",
+        "tavily_extract",
+        "fetch_web_page",
+        "extract_web_page",
+        "search_web",
+    }
+)
+
+# 出现这些词说明用户确实需要联网新闻/分析/跨行比较/指定网页，保留搜索工具不让位
+_WEB_SEARCH_KEEP_KEYWORDS = (
+    "搜索",
+    "搜一下",
+    "联网",
+    "查网页",
+    "网页",
+    "网站",
+    "链接",
+    "http://",
+    "https://",
+    "www.",
+    "新闻",
+    "资讯",
+    "消息",
+    "报道",
+    "为什么",
+    "原因",
+    "为何",
+    "怎么回事",
+    "分析",
+    "预测",
+    "美联储",
+    "央行",
+    "加息",
+    "降息",
+    "政策",
+    "国际市场",
+    "离岸",
+    "在岸",
+    "中间价",
+    "新浪",
+    "investing",
+    "百度",
+    "谷歌",
+    "google",
+    "baidu",
+    "全网",
+    "各大银行",
+    "哪家银行",
+    "哪个银行",
+    "十大银行",
+    "对比",
+    "比较",
+)
+
+# 仅依赖本地插件配置的提醒/监控管理关键词（即使未启用 icbc_query_rate 也不应走联网搜索）
+_LOCAL_ALERT_ONLY_KEYWORDS = (
+    "提醒设置",
+    "监控规则",
+    "监控",
+    "防刷屏",
+    "免打扰",
+    "波动加速",
+    "波动提醒",
+    "曲线追踪",
+    "定时推图",
+    "走势图",
+    "推图",
+)
+
+
+def is_web_search_tool_name(name: str) -> bool:
+    """判断工具名是否属于内置网页搜索/网页正文抓取工具。"""
+    low = str(name or "").strip().lower()
+    if not low:
+        return False
+    return (
+        low in WEB_SEARCH_TOOL_NAMES
+        or low in _WEB_SEARCH_TOOL_ALIASES
+        or low.startswith("web_search_")
+    )
+
+
+def should_suppress_web_search_for_icbc(
+    text: str,
+    extra_currencies=(),
+    active_icbc_tools=(),
+) -> bool:
+    """判断本轮请求是否应临时隐藏内置网页搜索工具，确保直接调用 icbc_* 工具。
+
+    只在以下条件全部成立时返回 True：
+    1. 本次请求确实启用了可用的 icbc_* 工具（查牌价需启用 icbc_query_rate，本地提醒管理需启用任意 icbc_*）；
+    2. 当前提问命中汇率/提醒场景（should_hint_icbc_tools 为 True）；
+    3. 未提及其他任何银行（含“对比工行和中行”也保留联网搜索）；
+    4. 未出现显式联网、新闻、涨跌原因分析、跨行比较等需求。
+    """
+    active = {
+        str(name or "").strip()
+        for name in (active_icbc_tools or ())
+        if str(name or "").strip().startswith("icbc_")
+    }
+    if not active:
+        return False
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    if _mentions_any_other_bank(raw):
+        return False
+    low = raw.lower()
+    if any(kw in low for kw in _WEB_SEARCH_KEEP_KEYWORDS):
+        return False
+    if not should_hint_icbc_tools(raw, extra_currencies=extra_currencies):
+        return False
+    if "icbc_query_rate" in active:
+        return True
+    return any(kw in raw for kw in _LOCAL_ALERT_ONLY_KEYWORDS)

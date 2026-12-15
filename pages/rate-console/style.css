@@ -825,6 +825,47 @@ select:focus {
   justify-content: flex-end;
 }
 
+/* 问号说明图标，悬停或聚焦时由 #tip 浮层显示内容 */
+.help {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 13px;
+  height: 13px;
+  margin-left: 4px;
+  border: 1px solid var(--line-strong);
+  border-radius: 50%;
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0;
+  color: var(--ink-3);
+  vertical-align: -2px;
+  cursor: help;
+  user-select: none;
+}
+
+.help:hover,
+.help:focus-visible {
+  color: var(--accent);
+  border-color: var(--accent);
+  outline: none;
+}
+
+.tip {
+  position: fixed;
+  z-index: 70;
+  max-width: 280px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 1.6;
+  background: var(--ink);
+  color: var(--bg);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.18);
+  pointer-events: none;
+}
+
 .grid-alerts td:last-child,
 .grid-alerts th:last-child {
   width: auto;
