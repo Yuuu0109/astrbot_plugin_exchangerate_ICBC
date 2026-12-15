@@ -119,9 +119,6 @@
     ],
   };
 
-  /** 重复提醒间隔的可选值（小时），0 为关闭。 */
-  const REPEAT_OPTIONS = [0, 1, 2, 4, 8, 12, 24];
-
   const PRICE_TYPES = {
     buy: { field: "结汇价", label: "结汇价" },
     sell: { field: "购汇价", label: "购汇价" },
@@ -351,6 +348,7 @@
     renderCurrencyOptions();
     // 牌价是规则表现价的来源，拿到后必须重画一次，否则「当前牌价」一列会一直是空
     renderMonitors();
+    refreshAlertTags();
 
     if (state.ratesError) {
       throw new Error(state.ratesError);
@@ -501,7 +499,7 @@
           <td class="num">${remainCell}</td>
           <td><div class="cell-tags"><span class="tag${triggered ? "" : " tag-muted"}">${triggered ? "已推送" : "等待中"}</span>${extraTags.join("")}</div></td>
           <td>
-            <button class="btn-danger" type="button" data-del-session="${escapeAttr(sessionId)}" data-del-currency="${escapeAttr(rule.currency)}" data-del-type="${escapeAttr(rule.type || "sell")}">删除</button>
+            <button class="btn-danger" type="button" data-del-session="${escapeAttr(sessionId)}" data-del-currency="${escapeAttr(rule.currency)}" data-del-condition="${escapeAttr(rule.condition)}" data-del-type="${escapeAttr(rule.type || "sell")}">删除</button>
           </td>
         </tr>`;
       })
@@ -805,7 +803,12 @@
   function renderParams(force) {
     if (state.paramsDirty && !force) return;
     state.paramsDirty = false;
-    Object.entries(PARAM_GROUPS).forEach(([group, items]) => {
+    const known = new Set(Object.values(PARAM_GROUPS).flat().map(([key]) => key));
+    const extra = Object.entries(state.alertParamSpecs)
+      .filter(([key]) => !known.has(key))
+      .map(([key, spec]) => [key, spec.label || key, ""]);
+    const groups = { ...PARAM_GROUPS, volatility: [...PARAM_GROUPS.volatility, ...extra] };
+    Object.entries(groups).forEach(([group, items]) => {
       const box = el.paramsForm.querySelector(`[data-param-group="${group}"]`);
       if (!box) return;
       box.innerHTML = items
@@ -816,9 +819,9 @@
           const tipText = `${tip}取值范围 ${spec.min} ~ ${spec.max} ${spec.unit}。`;
           return `
           <label class="field param-field">
-            <span>${escapeHtml(label)}<span class="help" tabindex="0" aria-label="说明" data-tip="${escapeAttr(tipText)}">?</span></span>
+            <span>${escapeHtml(label)}<span class="help" tabindex="0" aria-label="说明" aria-describedby="tip" data-tip="${escapeAttr(tipText)}">?</span></span>
             <span class="field-inline">
-              <input type="number" data-param="${escapeAttr(key)}" value="${escapeAttr(value)}" min="${spec.min}" max="${spec.max}" step="${spec.integer ? "1" : "0.01"}" required>
+              <input type="number" data-param="${escapeAttr(key)}" value="${escapeAttr(value)}" min="${spec.min}" max="${spec.max}" step="${spec.integer ? "1" : "any"}" required>
               <small class="field-hint is-empty">${escapeHtml(spec.unit)}</small>
             </span>
           </label>`;
@@ -849,9 +852,32 @@
 
   function notifySwitchHtml(field, sessionId, on) {
     return `<label class="switch">
-        <input type="checkbox" data-notify-field="${field}" data-notify-session="${escapeAttr(sessionId)}"${on ? " checked" : ""}>
+        <input type="checkbox" aria-label="${escapeAttr(sessionId)} ${NOTIFY_LABELS[field]}" data-notify-field="${field}" data-notify-session="${escapeAttr(sessionId)}"${on ? " checked" : ""}>
         <span>${on ? "开启" : "关闭"}</span>
       </label>`;
+  }
+
+  function alertTags(sessionId) {
+    const tags = [];
+    sessionCurrencies(sessionId).forEach((name) => {
+      if (state.volatility[name]?.mode === "fast") {
+        tags.push(`<span class="tag tag-warn">${escapeHtml(name)} 加速中</span>`);
+      }
+    });
+    if (state.quietActive[sessionId]) {
+      tags.push('<span class="tag tag-muted">免打扰中</span>');
+    }
+    if (state.pendingDigest[sessionId]) {
+      tags.push(`<span class="tag tag-muted">待汇总 ${state.pendingDigest[sessionId]} 条</span>`);
+    }
+
+    return tags.join("") || '<span class="hint">—</span>';
+  }
+
+  function refreshAlertTags() {
+    el.alertsBody.querySelectorAll("[data-alert-tags]").forEach((box) => {
+      box.innerHTML = alertTags(box.dataset.alertTags);
+    });
   }
 
   function renderAlerts() {
@@ -864,55 +890,62 @@
         const s = notifyOf(sessionId);
         const isCurrent = sessionId === state.sessionId;
         const repeat = Number(s.repeat_hours) || 0;
-        const options = REPEAT_OPTIONS.includes(repeat)
-          ? REPEAT_OPTIONS
-          : [...REPEAT_OPTIONS, repeat].sort((a, b) => a - b);
-        const repeatSelect = `<select class="select-mini" data-notify-repeat="${escapeAttr(sessionId)}"${s.anti_spam ? "" : " disabled"}>
-            ${options
-              .map(
-                (hours) =>
-                  `<option value="${hours}"${hours === repeat ? " selected" : ""}>${hours ? `每 ${hours} 小时` : "关闭"}</option>`,
-              )
-              .join("")}
-          </select>`;
-
-        const tags = [];
-        sessionCurrencies(sessionId).forEach((name) => {
-          if (state.volatility[name]?.mode === "fast") {
-            tags.push(`<span class="tag tag-warn">${escapeHtml(name)} 加速中</span>`);
-          }
-        });
-        if (state.quietActive[sessionId]) {
-          tags.push('<span class="tag tag-muted">免打扰中</span>');
-        }
-        if (state.pendingDigest[sessionId]) {
-          tags.push(`<span class="tag tag-muted">待汇总 ${state.pendingDigest[sessionId]} 条</span>`);
-        }
+        const repeatInput = `<input type="number" class="select-mini" min="0" max="72" step="any" required
+          aria-label="${escapeAttr(sessionId)} 重复提醒间隔（小时）" data-notify-repeat="${escapeAttr(sessionId)}"
+          value="${repeat}"${s.anti_spam ? "" : " disabled"}>`;
 
         return `
         <tr${isCurrent ? ' class="is-current"' : ""}>
           <td class="session-cell">${sessionCellHtml(sessionId, isCurrent)}</td>
           <td>${notifySwitchHtml("anti_spam", sessionId, s.anti_spam)}</td>
-          <td>${repeatSelect}</td>
+          <td>${repeatInput}</td>
           <td>${notifySwitchHtml("quiet_enabled", sessionId, s.quiet_enabled)}</td>
           <td>
             <div class="cell-range">
-              <input type="time" class="time-mini" data-quiet-session="${escapeAttr(sessionId)}" data-quiet-start value="${escapeAttr(s.quiet_start || "")}">
+              <input type="time" class="time-mini" data-quiet-session="${escapeAttr(sessionId)}" data-quiet-start aria-label="${escapeAttr(sessionId)} 免打扰开始" value="${escapeAttr(s.quiet_start || "")}">
               <span class="hint">至</span>
-              <input type="time" class="time-mini" data-quiet-session="${escapeAttr(sessionId)}" data-quiet-end value="${escapeAttr(s.quiet_end || "")}">
+              <input type="time" class="time-mini" data-quiet-session="${escapeAttr(sessionId)}" data-quiet-end aria-label="${escapeAttr(sessionId)} 免打扰结束" value="${escapeAttr(s.quiet_end || "")}">
             </div>
           </td>
           <td>${notifySwitchHtml("volatility", sessionId, s.volatility)}</td>
-          <td><div class="cell-tags">${tags.join("") || '<span class="hint">—</span>'}</div></td>
+          <td><div class="cell-tags" data-alert-tags="${escapeAttr(sessionId)}">${alertTags(sessionId)}</div></td>
         </tr>`;
       })
       .join("");
   }
 
-  /** 保存某个会话的提醒设置，并重新读取状态以同步免打扰等实时标记。 */
-  async function saveNotify(sessionId, patch) {
-    await callPost("settings", { session_id: sessionId, notify: patch });
-    await loadState();
+  // 串行处理离开时间框和切换开关产生的写入，保留正在编辑的表单和焦点。
+  let notifyQueue = Promise.resolve();
+  let notifyRevision = 0;
+
+  async function refreshAlertState() {
+    const revision = notifyRevision;
+    const data = await callGet("state");
+    if (revision !== notifyRevision) return;
+    state.volatility = data.volatility_state || {};
+    state.quietActive = data.quiet_active || {};
+    state.pendingDigest = data.pending_digest || {};
+    state.monitors = data.monitors || {};
+    state.chartMonitors = data.chart_monitors || {};
+    state.sessions = data.sessions || [];
+    state.notifySettings = data.notify_settings || {};
+    renderMonitors();
+    if (el.alertsBody.contains(document.activeElement)) refreshAlertTags();
+    else renderAlerts();
+  }
+
+  function saveNotify(sessionId, patch) {
+    notifyRevision++;
+    const pending = notifyQueue.then(async () => {
+      const result = await callPost("settings", { session_id: sessionId, notify: patch });
+      notifyRevision++;
+      state.notifySettings[sessionId] = result.notify_settings[sessionId];
+      state.quietActive[sessionId] = result.quiet_active;
+      refreshAlertTags();
+      renderMonitors();
+    });
+    notifyQueue = pending.catch(() => {});
+    return pending;
   }
 
   /** 切换标签页。 */
@@ -1164,6 +1197,10 @@
       const on = toggle.checked;
       try {
         await saveNotify(toggle.dataset.notifySession, { [field]: on });
+        toggle.nextElementSibling.textContent = on ? "开启" : "关闭";
+        if (field === "anti_spam") {
+          toggle.closest("tr").querySelector("[data-notify-repeat]").disabled = !on;
+        }
         toast(`${NOTIFY_LABELS[field] || "设置"}已${on ? "开启" : "关闭"}`);
       } catch (error) {
         toggle.checked = !on;
@@ -1174,13 +1211,17 @@
 
     const repeat = target.closest("[data-notify-repeat]");
     if (repeat) {
+      if (!repeat.reportValidity()) {
+        repeat.value = notifyOf(repeat.dataset.notifyRepeat).repeat_hours;
+        return;
+      }
       const hours = Number(repeat.value);
       try {
         await saveNotify(repeat.dataset.notifyRepeat, { repeat_hours: hours });
         toast(hours ? `重复提醒：每 ${hours} 小时` : "已关闭重复提醒");
       } catch (error) {
         toast(error.message || "修改失败", true);
-        renderAlerts();
+        repeat.value = notifyOf(repeat.dataset.notifyRepeat).repeat_hours;
       }
       return;
     }
@@ -1200,7 +1241,13 @@
     const start = row.querySelector("[data-quiet-start]").value;
     const end = row.querySelector("[data-quiet-end]").value;
     const current = notifyOf(sessionId);
-    if (!start || !end || (start === current.quiet_start && end === current.quiet_end)) {
+    if (!start || !end || start === end) {
+      toast("请填写完整且不同的免打扰起止时间", true);
+      row.querySelector("[data-quiet-start]").value = current.quiet_start;
+      row.querySelector("[data-quiet-end]").value = current.quiet_end;
+      return;
+    }
+    if (start === current.quiet_start && end === current.quiet_end) {
       return;
     }
     try {
@@ -1208,7 +1255,8 @@
       toast(`免打扰时段：${start} 至 ${end}`);
     } catch (error) {
       toast(error.message || "修改失败", true);
-      renderAlerts();
+      row.querySelector("[data-quiet-start]").value = current.quiet_start;
+      row.querySelector("[data-quiet-end]").value = current.quiet_end;
     }
   });
 
@@ -1305,6 +1353,7 @@
         session_id: button.dataset.delSession,
         currency: button.dataset.delCurrency,
         type: button.dataset.delType,
+        condition: button.dataset.delCondition,
       });
       state.monitors = result.monitors || state.monitors;
       renderMonitors();
@@ -1542,6 +1591,7 @@
       // 牌价与规则表现价每 60 秒自动刷新一次，页面挂着也能看到最新值
       window.setInterval(() => {
         loadRates().catch(() => {});
+        notifyQueue.then(refreshAlertState).catch(() => {});
       }, 60000);
     });
 })();

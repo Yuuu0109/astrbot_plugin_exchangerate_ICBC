@@ -218,12 +218,12 @@
           <thead>
             <tr>
               <th scope="col">会话</th>
-              <th scope="col">防刷屏<span class="help" tabindex="0" aria-label="说明" data-tip="开启后阈值规则越线只提醒一次，回到阈值另一侧并超出回落缓冲后才重新提醒；越线期间继续创新低或新高达到再提醒步长时再提醒一次。同一次检查的多条提醒合并为一条消息。关闭则越线期间每次检查都会提醒。">?</span></th>
-              <th scope="col">重复提醒<span class="help" tabindex="0" aria-label="说明" data-tip="价格持续越线时，每隔所选小时数再提醒一次。仅在防刷屏开启时可用。">?</span></th>
-              <th scope="col">免打扰<span class="help" tabindex="0" aria-label="说明" data-tip="时段内的提醒先暂存，结束时合并为一条汇总发送，包含首次触发时间与价格、期间最高/最低价、当前价以及波动与转折事件。">?</span></th>
-              <th scope="col">时段<span class="help" tabindex="0" aria-label="说明" data-tip="免打扰的起止时间，支持跨午夜，例如 23:00 至 08:00。起止时间不能相同。">?</span></th>
-              <th scope="col">波动提醒<span class="help" tabindex="0" aria-label="说明" data-tip="对该会话已监控或追踪的币种，统计窗口内涨跌幅达到加速阈值时临时加快检查频率，并在加速期间提醒见顶回落、见底回升。参数见上方「波动加速」。">?</span></th>
-              <th scope="col">状态<span class="help" tabindex="0" aria-label="说明" data-tip="加速中：该币种正处于波动加速检查；免打扰中：当前处于免打扰时段；待汇总：免打扰期间暂存、等待结束时发送的提醒条数。">?</span></th>
+              <th scope="col">防刷屏<span class="help" tabindex="0" aria-label="说明" aria-describedby="tip" data-tip="开启后阈值规则越线只提醒一次，回到阈值另一侧并超出回落缓冲后才重新提醒；越线期间继续创新低或新高达到再提醒步长时再提醒一次。同一次检查的多条提醒合并为一条消息。关闭则越线期间每次检查都会提醒。">?</span></th>
+              <th scope="col">重复提醒（小时）<span class="help" tabindex="0" aria-label="说明" aria-describedby="tip" data-tip="价格持续越线时，按设定间隔再提醒一次，可填 0 到 72 小时，0 表示关闭。仅在防刷屏开启时可用。">?</span></th>
+              <th scope="col">免打扰<span class="help" tabindex="0" aria-label="说明" aria-describedby="tip" data-tip="时段内的提醒先暂存，结束时合并为一条汇总发送，包含首次触发时间与价格、期间最高/最低价、当前价以及波动与转折事件。">?</span></th>
+              <th scope="col">时段<span class="help" tabindex="0" aria-label="说明" aria-describedby="tip" data-tip="免打扰的起止时间，支持跨午夜，例如 23:00 至 08:00。起止时间不能相同。">?</span></th>
+              <th scope="col">波动提醒<span class="help" tabindex="0" aria-label="说明" aria-describedby="tip" data-tip="对该会话已监控或追踪的币种，统计窗口内涨跌幅达到加速阈值时临时加快检查频率，并在加速期间提醒见顶回落、见底回升。参数见上方「波动加速」。">?</span></th>
+              <th scope="col">状态<span class="help" tabindex="0" aria-label="说明" aria-describedby="tip" data-tip="加速中：该币种正处于波动加速检查；免打扰中：当前处于免打扰时段；待汇总：免打扰期间暂存、等待结束时发送的提醒条数。">?</span></th>
             </tr>
           </thead>
           <tbody id="alerts-body"></tbody>

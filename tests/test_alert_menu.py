@@ -22,7 +22,7 @@ import sys
 import tempfile
 import types
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -66,6 +66,13 @@ FILTER_CALLS = []
 
 class FakeFilter:
     """只记录装饰器参数，保持被装饰函数原样。"""
+
+    @staticmethod
+    def dispatch_menu(handler, event):
+        action = inspect.signature(handler).parameters["action"]
+        tokens = event.message_str.split()[1:]
+        value = " ".join(tokens) if action.annotation is MAIN.GreedyStr else tokens[0]
+        return handler(event, value)
 
     class EventMessageType:
         ALL = "all"
@@ -129,9 +136,13 @@ class FakeContext:
     """模拟 AstrBot Context 中本插件用到的最小子集。"""
 
     def __init__(self, wake_prefix=("/",)):
+        self.routes = {}
         self.platform_manager = None
         self.conversation_manager = None
         self._config = {"wake_prefix": list(wake_prefix)}
+
+    def register_web_api(self, path, handler, methods, desc):
+        self.routes[path] = (handler, methods)
 
     def get_config(self, umo=None):
         return self._config
@@ -217,6 +228,7 @@ class StubSessionWaiter:
         self.handler = None
         self.record_history_chains = record_history_chains
         self.session_controller = StubController()
+        self._lock = asyncio.Lock()
 
     async def register_wait(self, handler, timeout=30):
         self.handler = handler
@@ -225,6 +237,7 @@ class StubSessionWaiter:
         if controller.future is None:
             controller.future = asyncio.get_running_loop().create_future()
         try:
+            controller.keep(timeout, reset_timeout=True)
             await controller.future
         finally:
             STUB_SESSIONS.pop(self.session_id, None)
@@ -276,7 +289,15 @@ async def stub_trigger(event) -> int:
         waiter = STUB_SESSIONS.get(key) if key else None
         if waiter is None:
             continue
-        await waiter.handler(waiter.session_controller, event)
+        controller = waiter.session_controller
+        if controller.future.done():
+            continue
+        async with waiter._lock:
+            if not controller.future.done():
+                try:
+                    await waiter.handler(controller, event)
+                except Exception as exc:
+                    controller.stop(exc)
         event.stop_event()
         triggered += 1
         STUB_TRIGGER_LOG.append((key, event))
@@ -677,7 +698,6 @@ class ParseMenuActionTests(unittest.TestCase):
         self.assertEqual(
             result["patch"],
             {
-                "quiet_enabled": True,
                 "quiet_start": "22:30",
                 "quiet_end": "07:30",
             },
@@ -845,6 +865,9 @@ class FakeMessageObj:
 
 
 class FakeEvent:
+    def is_admin(self):
+        return False
+
     """模拟 AstrMessageEvent；`no_message_obj=True` 复现 message_obj 缺失的场景。"""
 
     def __init__(
@@ -1003,7 +1026,10 @@ class PluginTestBase(unittest.TestCase):
         STUB_SESSIONS.clear()
         STUB_FILTERS.clear()
         STUB_TRIGGER_LOG.clear()
-        FakeStarTools.data_dir = tempfile.mkdtemp(prefix="icbc_alert_menu_")
+        self.addCleanup(setattr, FakeStarTools, "data_dir", FakeStarTools.data_dir)
+        FakeStarTools.data_dir = tempfile.mkdtemp(
+            prefix="icbc_alert_menu_", dir=os.environ.get("ICBC_TEST_TMPDIR")
+        )
         self.addCleanup(shutil.rmtree, FakeStarTools.data_dir, ignore_errors=True)
         self.context = FakeContext(wake_prefix=self.wake_prefix)
         self.plugin = MAIN.ICBCExchangeRatePlugin(self.context)
@@ -1097,7 +1123,7 @@ class AlertMenuDirectTests(PluginTestBase):
         self.assertIn("免打扰时段已改为 22:30-07:30。", texts[0])
         self.assertEqual(self.stored_settings()["quiet_start"], "22:30")
         self.assertEqual(self.stored_settings()["quiet_end"], "07:30")
-        self.assertTrue(self.stored_settings()["quiet_enabled"])
+        self.assertFalse(self.plugin._notify_for(self.umo)["quiet_enabled"])
 
     def test_direct_vol_status(self):
         self.offline_rates()
@@ -1146,7 +1172,7 @@ class AlertMenuDirectTests(PluginTestBase):
             if action.startswith("3"):
                 self.offline_rates()
             texts = collect_plain(
-                run_async(lambda a=action: collect(plugin.alert_menu_cmd(self.event(), a)))
+                run_async(lambda a=action: collect(FakeFilter.dispatch_menu(plugin.alert_menu_cmd, self.event("/icbc_set  " + a))))
             )
             self.assertIn(expected, texts[0], action)
 
@@ -1332,7 +1358,7 @@ class AlertMenuInteractiveTests(PluginTestBase):
         reply = run_async(scenario)
         menu = reply.sent_texts()[0]
         self.assertIn("免打扰时段已改为 22:30-07:30。", menu)
-        self.assertIn("3. 免打扰：已开启 · 22:30-07:30", menu)
+        self.assertIn("3. 免打扰：已关闭 · 22:30-07:30", menu)
         self.assertEqual(self.stored_settings()["quiet_start"], "22:30")
 
     def test_preset(self):
@@ -1377,12 +1403,12 @@ class AlertMenuInteractiveTests(PluginTestBase):
             with patch.object(self.plugin, "_volatility_report", slow_report):
                 await stub_trigger(reply)
             # 续期发生在查询之前：查询开始时已经有一次 keep，且会话仍然存活
-            self.assertEqual(observed["keeps_at_query_start"], [(60, True)])
+            self.assertEqual(observed["keeps_at_query_start"], [(60, True)] * 2)
             self.assertFalse(observed["stopped_at_query_start"])
             self.assertFalse(observed["future_done_at_query_start"])
             # 查询结束后再续期一次，参数为 60 秒并重置超时
             self.assertEqual(waiter.session_controller.keeps[-1], (60, True))
-            self.assertEqual(len(waiter.session_controller.keeps), 2)
+            self.assertEqual(len(waiter.session_controller.keeps), 3)
             self.assertFalse(waiter.session_controller.stopped)
             self.assertFalse(waiter.session_controller.future.done())
             # 续期后仍然能处理下一条输入
@@ -1430,7 +1456,7 @@ class AlertMenuInteractiveTests(PluginTestBase):
         self.assertEqual(reply.sent_texts(), ["波动提醒：未开启"])
         self.assertTrue(controller.future.done())
         # 查询前的那一次 keep 之后，done=True 时不再续期
-        self.assertEqual(controller.keeps, [(60, True)])
+        self.assertEqual(controller.keeps, [(60, True)] * 2)
 
     def test_vol_status_does_not_outlive_short_remaining_timeout(self):
         """回归：剩余超时极短时慢查询不能先销毁 waiter 再误导提示「可继续回复」。
@@ -1468,7 +1494,7 @@ class AlertMenuInteractiveTests(PluginTestBase):
         self.assertNotIn("可继续回复", reply.sent_texts()[0])
 
     def test_vol_status_skips_reply_tail_when_controller_already_done(self):
-        """controller.future.done() 为真时只发报告、不续期。"""
+        """controller.future.done() 为真时不再派发。"""
 
         async def scenario():
             event = self.event("/icbc_set")
@@ -1486,9 +1512,9 @@ class AlertMenuInteractiveTests(PluginTestBase):
             return reply, controller
 
         reply, controller = run_async(scenario)
-        self.assertEqual(reply.sent_texts(), ["波动提醒：未开启"])
-        # 结束时连查询前的 keep 都不做（future 已经 done）
-        self.assertEqual(controller.keeps, [])
+        self.assertEqual(reply.sent_texts(), [])
+        # 只有注册时的 keep
+        self.assertEqual(controller.keeps, [(60, True)])
 
     def test_custom_prefix_without_message_obj(self):
         """回归：message_obj 缺失但 message_str 带自定义前缀也要识别为新指令。"""
@@ -1758,7 +1784,7 @@ class SenderIsolationTests(PluginTestBase):
             self.assertFalse(self.stored_settings()["anti_spam"])
             self.assertIn("1. 防刷屏：已关闭", reply_a.sent_texts()[0])
             # B 的菜单完全没被 A 的消息打扰
-            self.assertEqual(STUB_SESSIONS[menu_key(event_b)].session_controller.keeps, [])
+            self.assertEqual(STUB_SESSIONS[menu_key(event_b)].session_controller.keeps, [(60, True)])
 
             reply_b = self.reply("1", sender="user-B")
             self.assertEqual(await stub_trigger(reply_b), 1)
@@ -1793,7 +1819,7 @@ class SenderIsolationTests(PluginTestBase):
             # 另一个群的设置没被碰过
             self.assertEqual(self.stored_settings(umo_2), {})
             self.assertEqual(
-                STUB_SESSIONS[menu_key(event_2)].session_controller.keeps, []
+                STUB_SESSIONS[menu_key(event_2)].session_controller.keeps, [(60, True)]
             )
 
             reply_2 = self.reply("1", umo=umo_2, sender="user-A")
@@ -1994,7 +2020,7 @@ class ConcurrentOpenTests(PluginTestBase):
             await task
             return second_event
 
-        second_event = run_async(scenario)
+        run_async(scenario)
         self.assertEqual(STUB_SESSIONS, {})
         self.assertEqual(self.plugin._active_alert_menus, set())
 
@@ -2955,6 +2981,7 @@ class ExtendedLlmToolsTests(PluginTestBase):
         offline = run_async(lambda: self.plugin.llm_query_rate(self.event(), "美元"))
         self.assertIn("无法获取最新汇率数据", offline)
 
+    @patch.object(FakeEvent, "is_admin", lambda self: True)
     def test_get_alert_settings_includes_rules_and_cross_session_hint(self):
         other_umo = "qq_official:GroupMessage:999999"
         self.plugin.data["known_sessions"][other_umo] = "换汇交流群"
@@ -3063,6 +3090,7 @@ class ExtendedLlmToolsTests(PluginTestBase):
         )
         self.assertIn("保存监控规则失败", bad_val)
 
+    @patch.object(FakeEvent, "is_admin", lambda self: True)
     def test_manage_chart_lifecycle_and_send_chart(self):
         self.offline_rates(self.SAMPLE_RATES)
 
@@ -3123,12 +3151,14 @@ class ExtendedLlmToolsTests(PluginTestBase):
         fake_path = os.path.join(FakeStarTools.data_dir, "usd_chart.png")
         with patch.object(
             MAIN.ExchangeRateChartGenerator, "generate", return_value=fake_path
-        ), patch.object(self.plugin, "_delayed_remove_file", new=AsyncMock()):
-            sent_res = run_async(
-                lambda: self.plugin.llm_manage_chart(
-                    ev, "send_chart", currency="USD"
-                )
-            )
+        ), patch.object(self.plugin, "_delayed_remove_file", new=AsyncMock()) as remove:
+            async def send_chart():
+                result = await self.plugin.llm_manage_chart(ev, "send_chart", currency="USD")
+                await asyncio.sleep(0)
+                remove.assert_awaited_once_with(fake_path)
+                return result
+
+            sent_res = run_async(send_chart)
         self.assertIn("已生成并发送 美元 的汇率走势图", sent_res)
         self.assertEqual(ev.sent, [("image", fake_path)])
 
@@ -3139,6 +3169,7 @@ class ExtendedLlmToolsTests(PluginTestBase):
         self.assertIn("已移除 美元 的汇率曲线追踪", del_res)
         self.assertEqual(self.plugin.data["chart_monitors"][self.umo], [])
 
+    @patch.object(FakeEvent, "is_admin", lambda self: True)
     def test_update_global_settings_atomic_validation(self):
         # 单独改全局监控 Cron 与单个全局参数
         res = run_async(
@@ -3523,6 +3554,595 @@ class DocsAndRegressionTests(PluginTestBase):
         )[0]
         self.assertIsNone(EMOJI_PATTERN.search(help_text))
         self.assertIsNone(EMOJI_PATTERN.search(self.plugin._render_alert_menu(self.umo)))
+
+
+class AlertRegressionTests(PluginTestBase):
+    def setUp(self):
+        super().setUp()
+        self.now = datetime(2026, 12, 14, 9)
+        self.rates = ExtendedLlmToolsTests.SAMPLE_RATES[:1]
+        self.rule = {
+            "currency": "USD",
+            "type": "sell",
+            "condition": "高于",
+            "threshold": 7.0,
+            "last_triggered": False,
+        }
+        self.plugin.data["monitors"][self.umo] = [self.rule]
+
+    def post(self, handler, **payload):
+        with patch.object(FakeRequest, "json", AsyncMock(return_value=payload)):
+            return run_async(handler)
+
+    def test_invalid_numbers_and_recovery(self):
+        for value in (True, "nan", "-inf", "1e309", 10**400):
+            with self.assertRaises(ValueError):
+                ALERT.validate_param("window_minutes", value)
+            result = self.post(
+                self.plugin.page_save_monitor,
+                threshold=value,
+                currency="美元",
+                type="sell",
+                condition="高于",
+                session_id=self.umo,
+            )
+            self.assertIn("error", result)
+        self.assertEqual(self.rule["threshold"], 7)
+        Path(self.plugin.data_file).write_text(
+            '{"alert_params":{"window_minutes":"inf"},"notify_settings":{"a":{"volatility":"off","repeat_hours":true}},"monitors":{"a":[{"threshold":NaN}]}}',
+            encoding="utf8",
+        )
+        self.plugin.load_data()
+        self.assertEqual(self.plugin._alert_params()["window_minutes"], 60)
+        self.assertFalse(self.plugin._notify_for("a")["volatility"])
+        self.assertEqual(self.plugin._notify_for("a")["repeat_hours"], 0)
+        MAIN.json.dumps(run_async(self.plugin.page_get_state), allow_nan=False)
+
+    def test_bad_rules_do_not_block_other_monitors(self):
+        p = self.plugin
+        legacy = dict(self.rule, notified_price="bad")
+        del legacy["type"]
+        data = {
+            "monitors": {
+                "broken": [
+                    None,
+                    42,
+                    {"threshold": 1},
+                    {"currency": "美元"},
+                    dict(self.rule, currency=[]),
+                    dict(self.rule, type="bad"),
+                ],
+                "wrong": "not a list",
+                self.umo: [False, legacy],
+            }
+        }
+        Path(p.data_file).write_text(MAIN.json.dumps(data), encoding="utf8")
+        p.load_data()
+        self.assertFalse(p.data["monitors"]["broken"])
+        self.assertFalse(p.data["monitors"]["wrong"])
+        self.assertEqual(p.data["monitors"][self.umo], [self.rule])
+        self.context.send_message = AsyncMock(return_value=True)
+
+        async def stop_after_check(waiter, timeout):
+            waiter.close()
+            raise asyncio.CancelledError
+
+        with (
+            patch.object(p, "fetch_exchange_rates", AsyncMock(return_value=self.rates)),
+            patch.object(MAIN.asyncio, "wait_for", stop_after_check),
+            patch.object(MAIN.asyncio, "sleep", side_effect=AssertionError("不应退避")),
+        ):
+            run_async(p.monitor_loop)
+        self.context.send_message.assert_awaited_once()
+        self.assertTrue(p.data["monitors"][self.umo][0]["last_triggered"])
+
+    def test_integer_digest_threshold_survives_reload(self):
+        p = self.plugin
+        now = self.now.replace(hour=23)
+        p.data["notify_settings"][self.umo] = {
+            "quiet_enabled": True,
+            "anti_spam": False,
+        }
+        self.rule["threshold"] = 7
+        run_async(lambda: p._check_and_notify_monitors(self.rates, now, {}))
+        rules = p.data["pending_digest"][self.umo]["rules"]
+        # 模拟旧版本首次触发时用整数拼键，条目里的展示名则是中文。
+        rules["USD|sell|高于|7"] = rules.pop("USD|sell|高于|7.0")
+        self.assertTrue(run_async(p.save_data))
+        p.load_data()
+        run_async(lambda: p._check_and_notify_monitors(self.rates, now, {}))
+        p.load_data()
+        digest = p.data["pending_digest"][self.umo]
+        self.assertEqual(list(digest["rules"]), ["USD|sell|高于|7.0"])
+        self.assertEqual(p._pending_digest_count(self.umo), 2)
+        self.assertEqual(
+            ALERT.format_digest(digest, p._price_lookup(self.rates)).count("美元"), 1
+        )
+
+    def test_merge_legacy_digest_preserves_first_extreme_and_distinct_thresholds(self):
+        for condition, first, extreme in (("高于", 7.1, 7.5), ("低于", 6.9, 6.5)):
+            info = dict(self.rule, condition=condition)
+            earlier, later = self.now, self.now + timedelta(minutes=5)
+            digest = ALERT.new_digest({}, earlier)
+            prefix = f"USD|sell|{condition}"
+            ALERT.digest_update_rule(
+                digest, prefix + "|7.0", info, extreme, later, True
+            )
+            ALERT.digest_update_rule(digest, prefix + "|7", info, first, earlier, True)
+            other = 7.000000000000001
+            ALERT.digest_update_rule(
+                digest, prefix, dict(info, threshold=other), first, earlier, True
+            )
+            self.plugin.data["pending_digest"][self.umo] = digest
+            for _ in range(2):
+                self.assertTrue(run_async(self.plugin.save_data))
+                self.plugin.load_data()
+                rules = self.plugin.data["pending_digest"][self.umo]["rules"]
+                self.assertEqual(len(rules), 2)
+                self.assertEqual(rules[prefix + "|" + str(other)]["count"], 1)
+                merged = rules[prefix + "|7.0"]
+                self.assertEqual(merged["count"], 2)
+                self.assertEqual(merged["first_price"], first)
+                self.assertEqual(merged["first_time"], earlier.strftime(ALERT.TIME_FMT))
+                self.assertEqual(merged["extreme_price"], extreme)
+                self.assertEqual(merged["extreme_time"], later.strftime(ALERT.TIME_FMT))
+
+    def test_digest_key_conflict_uses_stored_threshold_in_either_order(self):
+        rows = [
+            ("USD|sell|高于|7", 7),
+            ("USD|sell|高于|7.0", 8),
+            ("美元|sell|高于|7", 7),
+        ]
+        for order in (rows, rows[::-1]):
+            digest = ALERT.new_digest({}, self.now)
+            for key, threshold in order:
+                info = dict(self.rule, currency="美元", threshold=threshold)
+                ALERT.digest_update_rule(
+                    digest, key, info, threshold + 0.1, self.now, True
+                )
+            self.plugin.data["pending_digest"][self.umo] = digest
+            for _ in range(2):
+                self.assertTrue(run_async(self.plugin.save_data))
+                self.plugin.load_data()
+                rules = self.plugin.data["pending_digest"][self.umo]["rules"]
+                self.assertEqual(
+                    {
+                        key: (entry["threshold"], entry["count"])
+                        for key, entry in rules.items()
+                    },
+                    {
+                        "USD|sell|高于|7.0": (7, 1),
+                        "USD|sell|高于|8.0": (8, 1),
+                        "美元|sell|高于|7.0": (7, 1),
+                    },
+                )
+
+    def test_digest_first_time_keeps_matching_price(self):
+        early = "2026-03-01 23:50:00"
+        late = "2026-03-02 00:05:00"
+        invalid = "2026-02-30 10:00:00"
+        for current, incoming, winner in (
+            (early, late, 0),
+            (late, early, 1),
+            (early, invalid, 0),
+            (invalid, early, 1),
+            (None, early, 1),
+            (early, 42, 0),
+            (None, invalid, 0),
+            (invalid, 42, 0),
+            (early, early, 0),
+        ):
+            with self.subTest(current=current, incoming=incoming):
+                rules = {}
+                times = (current, incoming)
+                prices = (7.15, 7.12)
+                for i, suffix in enumerate(("7", "7.0")):
+                    entry = dict(
+                        self.rule, count=1, first_price=prices[i], extreme_price=7.25
+                    )
+                    if times[i] is not None:
+                        entry["first_time"] = times[i]
+                    ALERT.restore_digest_rule(rules, f"USD|sell|高于|{suffix}", entry)
+                merged = rules["USD|sell|高于|7.0"]
+                self.assertEqual(merged.get("first_time"), times[winner])
+                self.assertEqual(merged["first_price"], prices[winner])
+                self.assertEqual(merged["count"], 2)
+
+    def test_equal_digest_extremes_keep_earliest_valid_time(self):
+        early = "2026-12-14 23:20:00"
+        for condition, price in (("高于", 7.25), ("低于", 6.75)):
+            for other in ("2026-12-15 00:05:00", None, "2026-02-30 10:00:00", 42):
+                for times in ((early, other), (other, early)):
+                    with self.subTest(condition=condition, times=times):
+                        rules = {}
+                        for suffix, stamp in zip(("7", "7.0"), times):
+                            entry = dict(
+                                self.rule,
+                                condition=condition,
+                                count=1,
+                                first_time=early,
+                                first_price=price,
+                                extreme_price=price,
+                            )
+                            if stamp is not None:
+                                entry["extreme_time"] = stamp
+                            ALERT.restore_digest_rule(
+                                rules, f"USD|sell|{condition}|{suffix}", entry
+                            )
+                        merged = rules[f"USD|sell|{condition}|7.0"]
+                        self.assertEqual(merged["extreme_time"], early)
+                        self.assertEqual(merged["count"], 2)
+
+    def test_nonfinite_history_round_trip(self):
+        p = self.plugin
+        tick = {"time": "2026-12-14 08:55:00", "buy": 7, "sell": 7.1}
+        digest = ALERT.new_digest(p._notify_for(self.umo), self.now)
+        ALERT.digest_update_rule(digest, "good", self.rule, 7.1, self.now, True)
+        digest["rules"]["bad"] = dict(digest["rules"]["good"], first_price=float("inf"))
+        digest["events"] = ["有效事件", float("nan")]
+        data = {
+            "volatility_state": {"美元": {"change_pct": float("nan")}},
+            "chart_data": {"美元": [tick, dict(tick, buy=float("-inf"))]},
+            "recent_ticks": {"美元": [dict(tick, sell="overflow"), tick]},
+            "pending_digest": {self.umo: digest},
+            "price_extremes": {
+                "美元": {
+                    "sell_high": {"price": float("inf"), "time": tick["time"]},
+                    "buy_low": {"price": 7, "time": tick["time"]},
+                }
+            },
+        }
+        path = Path(p.data_file)
+        path.write_text(
+            MAIN.json.dumps(data).replace('"overflow"', "1e309"), encoding="utf8"
+        )
+        p.load_data()
+        self.assertTrue(run_async(p.save_data))
+        self.assertNotIn(
+            "error",
+            self.post(p.page_save_settings, alert_params={"window_minutes": 30}),
+        )
+        p = MAIN.ICBCExchangeRatePlugin(self.context)
+        self.assertEqual(p._alert_params()["window_minutes"], 30)
+        self.assertEqual(p.data["volatility_state"]["美元"]["change_pct"], 0)
+        for key in ("chart_data", "recent_ticks"):
+            self.assertEqual(p.data[key]["美元"], [tick])
+        self.assertEqual(list(p.data["price_extremes"]["美元"]), ["buy_low"])
+        saved = p.data["pending_digest"][self.umo]
+        self.assertEqual(list(saved["rules"]), ["good"])
+        self.assertIn(
+            "有效事件", ALERT.format_digest(saved, p._price_lookup(self.rates))
+        )
+        run_async(lambda: p._update_price_extremes(self.rates))
+        MAIN.json.dumps(run_async(p.page_get_state), allow_nan=False)
+        self.assertTrue(run_async(p.save_data))
+
+    def test_damaged_volatility_state_recovery(self):
+        p = self.plugin
+        for broken in (
+            "bad",
+            {
+                "sell": {"dir": "up", "ext": "bad"},
+                "buy": [],
+                "change_pct": "bad",
+                "change_type": [],
+            },
+            {"buy": {"hi": "bad", "lo": 1}, "sell": {"dir": "down", "ext": 0}},
+        ):
+            with self.subTest(broken=broken):
+                Path(p.data_file).write_text(
+                    MAIN.json.dumps({"volatility_state": {"美元": broken}}),
+                    encoding="utf8",
+                )
+                p.load_data()
+                self.assertIn("美元", run_async(lambda: p._volatility_report(self.umo)))
+                self.assertFalse(p.data["volatility_state"]["美元"]["sell"])
+                p.data["volatility_state"]["美元"] = broken
+                self.assertIn("美元", run_async(lambda: p._volatility_report(self.umo)))
+                run_async(lambda: p._process_volatility(self.rates, self.now, {}))
+                self.assertEqual(p.data["volatility_state"]["美元"]["mode"], "normal")
+        state = ALERT.normalize_volatility_state(
+            {
+                "mode": "fast",
+                "since": self.now.strftime(ALERT.TIME_FMT),
+                "sell": {"dir": "up", "ext": "7.2", "last_turn": {"dir": "up"}},
+                "buy": {"hi": "bad", "lo": 7},
+            }
+        )
+        self.assertEqual(state["mode"], "fast")
+        self.assertEqual(state["sell"], {"dir": "up", "ext": 7.2})
+        self.assertFalse(state["buy"])
+
+    def test_settings_validation_write_failure_and_wakeup(self):
+        p = self.plugin
+        old = p.data["cron"]
+        data = {
+            "cron": "*/5 * * * *",
+            "session_id": self.umo,
+            "chart_cron": "0 * * * *",
+        }
+        self.assertIn(
+            "error",
+            self.post(
+                p.page_save_settings, **data, alert_params={"window_minutes": "inf"}
+            ),
+        )
+        with patch.object(p, "save_data", AsyncMock(return_value=False)):
+            self.assertIn("error", self.post(p.page_save_settings, **data))
+            self.assertIn(
+                "失败",
+                run_async(
+                    lambda: p.llm_update_alert_settings(self.event(), volatility="on")
+                ),
+            )
+        self.assertEqual(p.data["cron"], old)
+        self.assertFalse(p.data["chart_cron_by_session"])
+        self.assertFalse(p._monitor_wakeup.is_set())
+        self.assertFalse(p._chart_wakeup.is_set())
+        self.assertFalse(p._notify_for(self.umo)["volatility"])
+        self.post(p.page_save_settings, alert_params={"fast_interval_minutes": 3})
+        self.assertTrue(p._monitor_wakeup.is_set())
+
+    def test_notify_only_session_and_partial_range(self):
+        p = self.plugin
+        p.data["monitors"].clear()
+        for key, value in (("quiet_end", "07:00"), ("quiet_start", "22:00")):
+            result = self.post(
+                p.page_save_settings, session_id=self.umo, notify={key: value}
+            )
+            self.assertNotIn("error", result)
+        self.assertEqual(p._notify_for(self.umo)["quiet_end"], "07:00")
+        self.assertIn(self.umo, run_async(p.page_get_state)["sessions"])
+        self.assertIn(self.umo, str(run_async(p.page_get_umo_options)))
+        self.assertIn(
+            "/icbc_set",
+            collect_plain(run_async(lambda: collect(p.list_monitors(self.event()))))[0],
+        )
+
+    def test_member_scope_and_required_switch(self):
+        p, ev = self.plugin, self.event()
+        other = "qq:GroupMessage:secret"
+        p.data["monitors"][other] = p.data["monitors"].pop(self.umo)
+        for scope in ("current", "all"):
+            self.assertNotIn(
+                other, run_async(lambda: p.llm_get_alert_settings(ev, scope=scope))
+            )
+        self.assertIn(
+            "管理员", run_async(lambda: p.llm_update_global_settings(ev, "0 * * * *"))
+        )
+        self.assertIn(
+            "管理员",
+            run_async(
+                lambda: p.llm_manage_chart(
+                    ev, "set_cron", scope="global", cron_expr="default"
+                )
+            ),
+        )
+        for cmd in (
+            p.param_cmd(ev, "触发", "1"),
+            p.set_cron(ev, "* * * * *"),
+            p.chart_cron_cmd(ev, "* * * * *"),
+        ):
+            self.assertIn("管理员", collect_plain(run_async(lambda: collect(cmd)))[0])
+        p.data["chart_auto_send"][self.umo] = True
+        self.assertIn("失败", run_async(lambda: p.llm_manage_chart(ev, "set_auto")))
+        self.assertIs(p.data["chart_auto_send"][self.umo], True)
+
+    def test_alias_update_and_delete_only_one_direction(self):
+        p = self.plugin
+        self.rule.update(notified_price=7.1, notified_at="old", last_triggered=True)
+        run_async(
+            lambda: collect(
+                p._add_monitor_impl(self.event(), "美金", "高于", 8, "sell")
+            )
+        )
+        rules = p.data["monitors"][self.umo]
+        self.assertEqual(len(rules), 1)
+        self.assertNotIn("notified_price", self.rule)
+        rules.append(dict(self.rule, condition="低于"))
+        self.post(
+            p.page_delete_monitor,
+            session_id=self.umo,
+            currency="美元",
+            condition="高于",
+            type="sell",
+        )
+        self.assertEqual(
+            [r["condition"] for r in p.data["monitors"][self.umo]], ["低于"]
+        )
+
+    def test_delivery_retry_and_rearm(self):
+        async def scenario():
+            p = self.plugin
+            self.context.send_message = AsyncMock(
+                side_effect=[RuntimeError(), False, True]
+            )
+            for expected in (False, False, True):
+                box = {}
+                await p._check_and_notify_monitors(self.rates, self.now, box)
+                self.assertFalse(self.rule["last_triggered"])
+                await p._deliver_outbox(box)
+                self.assertEqual(self.rule["last_triggered"], expected)
+            box = {}
+            await p._check_and_notify_monitors(self.rates, self.now, box)
+            self.assertFalse(box)
+            for price, expected in ((7.2, "step"), (7.2, "repeat"), (6.9, None)):
+                self.now += timedelta(hours=2)
+                self.assertEqual(
+                    ALERT.evaluate_rule(
+                        self.rule, price, self.now, True, 1, ALERT.DEFAULT_ALERT_PARAMS
+                    ),
+                    expected,
+                )
+            self.assertFalse(self.rule["last_triggered"])
+
+        run_async(scenario)
+
+    def test_quiet_boundaries_and_digest_retry(self):
+        p = self.plugin
+        for hour, expected in ((23, True), (0, True), (8, False), (22, False)):
+            self.assertEqual(
+                ALERT.is_quiet(self.now.replace(hour=hour), "23:00", "08:00"), expected
+            )
+        self.assertFalse(ALERT.is_quiet(self.now, "09:00", "09:00"))
+        self.assertTrue(ALERT.is_quiet(self.now, "09:00", "10:00"))
+        p.data["notify_settings"][self.umo] = {"quiet_enabled": True}
+        digests = p.data["pending_digest"]
+        digests["bad"] = {"rules": {"bad": {}}}
+        night = self.now - timedelta(hours=10)
+        run_async(lambda: p._check_and_notify_monitors(self.rates, night, {}))
+        digest = digests[self.umo]
+        key, entry = next(iter(digest["rules"].items()))
+        self.assertFalse(
+            ALERT.digest_update_rule(digest, key, entry, 7.13, night, False)
+        )
+        ALERT.digest_add_event(digest, night, "波动")
+        self.assertIn("12-13 23:00", ALERT.format_digest(digest, lambda *_: None))
+        self.context.send_message = AsyncMock(side_effect=[False, RuntimeError(), True])
+        for retained in (True, True, False):
+            run_async(lambda: p._flush_digests(self.rates, self.now))
+            self.assertEqual(self.umo in digests, retained)
+            self.assertIn("bad", digests)
+
+    def test_gap_invalid_prices_and_corrupt_mode(self):
+        ticks = []
+        ALERT.append_tick(ticks, self.now - timedelta(hours=40), 7, 7, "old")
+        ALERT.append_tick(ticks, self.now, 7.1, 7.1, "new")
+        self.assertEqual(ALERT.window_change(ticks, self.now, 60), (0, 0))
+        self.assertFalse(ALERT.append_tick(ticks, self.now, float("inf"), 7, "x"))
+        state = {"mode": "fast", "since": None}
+        self.assertEqual(ALERT.update_mode(state, 1, self.now, {}, True), "timeout")
+        self.assertIsNone(ALERT.update_mode(state, 1, self.now, {}, True))
+        state["cooldown_until"] = 42
+        self.assertIsNone(ALERT.update_mode(state, float("nan"), self.now, {}, True))
+        self.assertEqual(ALERT.update_mode(state, 1, self.now, {}, True), "enter")
+
+    def test_turn_on_exit_missing_quote_and_local_report(self):
+        p = self.plugin
+        p.data["notify_settings"][self.umo] = {"volatility": True}
+        run_async(lambda: p._process_volatility(self.rates, self.now, {}))
+        state = p.data["volatility_state"]["美元"]
+        self.assertFalse(state["sell"])
+        state.update(
+            mode="fast",
+            since=self.now.strftime(ALERT.TIME_FMT),
+            calm_checks=2,
+            sell={"dir": "up", "ext": 7.2},
+        )
+        run_async(lambda: p._process_volatility([], self.now, {}))
+        self.assertIs(p.data["volatility_state"]["美元"], state)
+        self.assertTrue(p.data["recent_ticks"]["美元"])
+        box = {}
+        rates = [dict(self.rates[0], foreignSell=7.129)]
+        run_async(
+            lambda: p._process_volatility(rates, self.now + timedelta(minutes=5), box)
+        )
+        self.assertEqual(state["mode"], "normal")
+        self.assertIn("见顶回落", "".join(box[self.umo]))
+        with patch.object(p, "fetch_exchange_rates", AsyncMock()) as fetch:
+            self.assertIn("美元", run_async(lambda: p._volatility_report(self.umo)))
+            fetch.assert_not_awaited()
+
+    def test_loop_and_shutdown(self):
+        async def scenario():
+            p = self.plugin
+            self.context.send_message = AsyncMock(return_value=True)
+            session = types.SimpleNamespace(closed=False, close=AsyncMock())
+            with patch.object(
+                MAIN.aiohttp, "ClientSession", return_value=session
+            ) as factory:
+                with patch.object(
+                    p, "fetch_exchange_rates", AsyncMock(return_value=self.rates)
+                ):
+                    await p.initialize()
+                    self.assertEqual(len(self.context.routes), 10)
+                    await asyncio.sleep(0)
+                    await p.terminate()
+                self.assertTrue(p.monitor_task.done() and p.chart_push_task.done())
+                session.close.assert_awaited_once()
+                session.closed = True
+                self.assertEqual(await p.fetch_exchange_rates(), [])
+                factory.assert_called_once()
+            self.assertTrue(self.rule["last_triggered"])
+
+        run_async(scenario)
+
+    def test_stale_delivery_does_not_overwrite_edits(self):
+        p = self.plugin
+
+        async def send(*args):
+            self.rule.update(threshold=9.0)
+            return True
+
+        self.context.send_message = send
+        box = {}
+        run_async(lambda: p._check_and_notify_monitors(self.rates, self.now, box))
+        run_async(lambda: p._deliver_outbox(box))
+        self.assertEqual(self.rule["threshold"], 9.0)
+        self.assertNotIn("notified_price", self.rule)
+
+    def test_volatility_reentry_and_noop(self):
+        p = self.plugin
+        p.data["notify_settings"][self.umo] = {"volatility": True}
+        run_async(lambda: p._process_volatility(self.rates, self.now, {}))
+        with patch.object(p, "save_data", AsyncMock()) as save:
+            run_async(lambda: p._process_volatility(self.rates, self.now, {}))
+            save.assert_not_awaited()
+        state = p.data["volatility_state"]["美元"]
+        state["sell"] = {"dir": "up", "ext": 8.0}
+        rates = [dict(self.rates[0], foreignSell=7.3)]
+        box = {}
+        run_async(
+            lambda: p._process_volatility(rates, self.now + timedelta(minutes=10), box)
+        )
+        self.assertEqual(state["mode"], "fast")
+        self.assertNotIn("转折提醒", "".join(box[self.umo]))
+        self.assertFalse(p._any_fast(ExtendedLlmToolsTests.SAMPLE_RATES[1:]))
+        self.assertTrue(p._any_fast(rates))
+
+    def test_offline_chart_api_and_tool_errors(self):
+        p = self.plugin
+        self.offline_rates()
+        self.post(p.page_chart_add, currency="美金", session_id=self.umo)
+        self.assertEqual(p.data["chart_monitors"][self.umo], ["美元"])
+        self.post(p.page_chart_delete, currency="USD", session_id=self.umo)
+        self.assertEqual(p.data["chart_monitors"][self.umo], [])
+        ev = self.event()
+        for call, hint in (
+            (p.llm_manage_chart(ev, "invalid"), "未知"),
+            (
+                p.llm_manage_chart(
+                    ev, "set_cron", scope="invalid", cron_expr="default"
+                ),
+                "未知",
+            ),
+            (p.llm_manage_chart(ev, "set_cron", cron_expr="bad"), "不合法"),
+            (p.llm_manage_monitor(ev, "invalid", currency="USD"), "未知"),
+            (p.llm_query_rate(ev, "美元"), "无法获取"),
+        ):
+            self.assertIn(hint, run_async(lambda: call))
+
+    def test_tool_intents(self):
+        for text in (
+            "查看我的提醒设置",
+            "帮我关掉免打扰",
+            "查看监控",
+            "提交行为 美元汇率",
+            "构建行情 美元汇率",
+        ):
+            self.assertTrue(ALERT.should_hint_icbc_tools(text))
+        for text in (
+            "查一下 ICBC 官网",
+            "写汇率换算代码",
+            "美元汇率为什么跌了",
+            "汇率",
+            "icbc",
+        ):
+            self.assertFalse(
+                ALERT.should_suppress_web_search_for_icbc(
+                    text, active_icbc_tools=["icbc_query_rate"]
+                )
+            )
 
 
 if __name__ == "__main__":

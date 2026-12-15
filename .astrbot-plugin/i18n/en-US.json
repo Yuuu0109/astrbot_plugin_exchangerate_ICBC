@@ -1,6 +1,7 @@
 {
   "metadata": {
     "display_name": "ICBC Exchange Rate",
+    "short_desc": "Live ICBC rates, threshold alerts, trend charts and volatility alerts",
     "desc": "Real-time ICBC exchange rate query, threshold alerts, trend charts, and volatility alerts."
   },
   "views": {

@@ -1,8 +1,10 @@
 import asyncio
 import copy
 import json
+import math
 import os
 import ssl
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 import aiohttp
@@ -48,6 +50,25 @@ _COMMON_CURRENCY_NAMES = {
     "JPY": "日元",
     "GBP": "英镑",
 }
+
+
+_CURRENCY_SYNONYMS = {
+    "美金": "USD", "美刀": "USD", "日币": "JPY", "港元": "HKD",
+    "澳元": "AUD", "加元": "CAD", "瑞郎": "CHF", "纽元": "NZD",
+}
+
+
+def _is_admin(event) -> bool:
+    check = getattr(event, "is_admin", None)
+    return callable(check) and check() is True
+
+
+@dataclass
+class _PendingRule:
+    text: str
+    rule: dict
+    before: dict
+    after: dict
 
 
 class _SenderSessionFilter(SessionFilter):
@@ -104,6 +125,7 @@ class _SenderSessionFilter(SessionFilter):
 class ICBCExchangeRatePlugin(Star):
     def __init__(self, context: Context):
         super().__init__(context)
+        self._closing = False
         self._session: aiohttp.ClientSession | None = None
         self.data: dict = {
             "cron": "*/30 * * * *",
@@ -149,27 +171,158 @@ class ICBCExchangeRatePlugin(Star):
         try:
             if os.path.exists(self.data_file):
                 with open(self.data_file, encoding="utf-8") as f:
-                    file_data = json.load(f)
+                    # NaN/Infinity 以及合法 JSON 数字 1e309 都可能读成非有限值。
+                    file_data = json.load(
+                        f,
+                        parse_constant=alert_logic.finite_number,
+                        parse_float=alert_logic.finite_number,
+                    )
                     self.data.update(
                         {k: v for k, v in file_data.items() if k in self.data}
                     )
                 logger.info(f"成功加载汇率监控数据: {self.data_file}")
         except Exception as e:
             logger.error(f"加载汇率监控配置失败: {e}")
-        # 老数据里没有 currency_names，或字段被写坏时回退为空映射
-        if not isinstance(self.data.get("currency_names"), dict):
-            self.data["currency_names"] = {}
+        for key in (
+            "currency_names",
+            "monitors",
+            "chart_monitors",
+            "recent_ticks",
+            "chart_data",
+            "price_extremes",
+            "pending_digest",
+            "volatility_state",
+        ):
+            if not isinstance(self.data.get(key), dict):
+                logger.warning(f"忽略损坏的数据字段 {key}")
+                self.data[key] = {}
+
+        self.data["alert_params"] = (
+            self._alert_params() if self.data.get("alert_params") else {}
+        )
+        stored = self.data.get("notify_settings")
+        self.data["notify_settings"] = {
+            sid: alert_logic.effective_notify(value)
+            for sid, value in (stored.items() if isinstance(stored, dict) else ())
+            if isinstance(value, dict)
+        }
+        self._normalize_monitors()
+        self._normalize_price_history()
+        self.data["volatility_state"] = {
+            name: alert_logic.normalize_volatility_state(state)
+            for name, state in self.data["volatility_state"].items()
+        }
+
+    def _normalize_monitors(self):
+        for sid, rules in self.data["monitors"].items():
+            clean = []
+            for rule in rules if isinstance(rules, list) else []:
+                if not (
+                    isinstance(rule, dict)
+                    and isinstance(rule.get("currency"), str)
+                    and rule["currency"].strip()
+                    and rule.get("condition") in ("高于", "低于")
+                    and rule.get("type", "sell") in ("buy", "sell")
+                ):
+                    continue
+                rule.setdefault("type", "sell")
+                rule["currency"] = rule["currency"].strip()
+                if not alert_logic.valid_prices(rule, "threshold"):
+                    # 保留身份完整的规则供用户修正，禁用非法阈值。
+                    rule["threshold"] = None
+                if not alert_logic.valid_prices(rule, "notified_price"):
+                    rule.pop("notified_price", None)
+                clean.append(rule)
+            if not isinstance(rules, list) or len(clean) != len(rules):
+                logger.warning(f"已跳过会话 {sid} 中结构损坏的监控规则")
+            self.data["monitors"][sid] = clean
+        for sid, names in self.data["chart_monitors"].items():
+            self.data["chart_monitors"][sid] = (
+                [
+                    name.strip()
+                    for name in names
+                    if isinstance(name, str) and name.strip()
+                ]
+                if isinstance(names, list)
+                else []
+            )
+
+    def _normalize_price_history(self):
+        """只剔除不可用的明细、极值或汇总条目，保留其他币种与会话。"""
+        for key in ("recent_ticks", "chart_data"):
+            for name, records in self.data[key].items():
+                self.data[key][name] = (
+                    [
+                        item
+                        for item in records
+                        if alert_logic.valid_prices(item, "buy", "sell")
+                        and isinstance(item.get("time"), str)
+                    ]
+                    if isinstance(records, list)
+                    else []
+                )
+        for name, extremes in self.data["price_extremes"].items():
+            self.data["price_extremes"][name] = (
+                {
+                    key: item
+                    for key, item in extremes.items()
+                    if alert_logic.valid_prices(item, "price")
+                    and isinstance(item.get("time"), str)
+                }
+                if isinstance(extremes, dict)
+                else {}
+            )
+
+        digests = self.data["pending_digest"]
+        for sid, digest in list(digests.items()):
+            if not isinstance(digest, dict):
+                del digests[sid]
+                continue
+            events = digest.get("events")
+            digest["events"] = (
+                [e for e in events if isinstance(e, str)]
+                if isinstance(events, list)
+                else []
+            )
+            rules = digest.get("rules")
+            digest["rules"] = {}
+            for key, entry in rules.items() if isinstance(rules, dict) else ():
+                if not (
+                    alert_logic.valid_prices(
+                        entry, "threshold", "first_price", "extreme_price"
+                    )
+                    and isinstance(entry.get("currency"), str)
+                    and entry.get("type") in ("buy", "sell")
+                    and entry.get("condition") in ("高于", "低于")
+                ):
+                    continue
+                if type(entry.get("count")) is not int or entry["count"] < 1:
+                    entry["count"] = 1
+                alert_logic.restore_digest_rule(digest["rules"], key, entry)
+
+    async def _save_settings(self, changes: dict) -> bool:
+        previous = {key: self.data[key] for key in changes}
+        self.data.update(changes)
+        if not await self.save_data():
+            self.data.update(previous)
+            return False
+        if changes.keys() & {"cron", "alert_params"}:
+            self._monitor_wakeup.set()
+        if changes.keys() & {"chart_cron", "chart_cron_by_session", "chart_auto_send"}:
+            self._chart_wakeup.set()
+        return True
 
     async def save_data(self) -> bool:
-        """把数据写入磁盘；成功返回 True，失败记录日志并返回 False。
-
-        返回值只是给需要「写盘成功才清脏标记」的调用方用的，
-        不关心结果的既有调用方可以照旧忽略。
-        """
+        """序列化成功后再替换数据文件，写盘失败返回 False。"""
         try:
             async with self._lock:
-                with open(self.data_file, "w", encoding="utf-8") as f:
-                    json.dump(self.data, f, ensure_ascii=False, indent=2)
+                content = json.dumps(
+                    self.data, ensure_ascii=False, indent=2, allow_nan=False
+                )
+                temp = self.data_file + ".tmp"
+                with open(temp, "w", encoding="utf-8") as f:
+                    f.write(content)
+                os.replace(temp, self.data_file)
             return True
         except Exception as e:
             logger.error(f"保存汇率监控配置失败: {e}")
@@ -256,12 +409,13 @@ class ICBCExchangeRatePlugin(Star):
 
     async def terminate(self):
         logger.info("销毁工商银行汇率监控插件...")
+        self._closing = True
+        tasks = [t for t in (self.monitor_task, self.chart_push_task) if t]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         if self._session and not self._session.closed:
             await self._session.close()
-        if self.monitor_task:
-            self.monitor_task.cancel()
-        if self.chart_push_task:
-            self.chart_push_task.cancel()
 
     async def fetch_exchange_rates(self) -> list[dict]:
         url = "https://papi.icbc.com.cn/exchanges/ns/getLatest"
@@ -279,6 +433,8 @@ class ICBCExchangeRatePlugin(Star):
 
         max_retries = 3
         for attempt in range(1, max_retries + 1):
+            if self._closing:
+                return []
             try:
                 if self._session is None or self._session.closed:
                     self._session = aiohttp.ClientSession()
@@ -337,6 +493,11 @@ class ICBCExchangeRatePlugin(Star):
                 "currencyCHName", ""
             ) or currency.upper() == rate.get("currencyENName", ""):
                 return rate
+        code = _CURRENCY_SYNONYMS.get(currency)
+        if code:
+            for rate in rates:
+                if rate.get("currencyENName") == code:
+                    return rate
         # 第二遍：部分匹配
         for rate in rates:
             if currency in rate.get(
@@ -478,25 +639,35 @@ class ICBCExchangeRatePlugin(Star):
             yield event.plain_result("无法识别当前会话。")
             return
 
+        try:
+            threshold = alert_logic.parse_positive_threshold(threshold)
+        except ValueError as e:
+            yield event.plain_result(str(e))
+            return
+        currency = self._canonical_currency(currency)
         monitors = self.data.setdefault("monitors", {})
         session_monitors = monitors.setdefault(session_id, [])
 
         # 检查是否已存在相同 币种+条件+类型 的规则，若存在则更新阈值
         for rule in session_monitors:
             if (
-                rule["currency"] == currency
+                self._canonical_currency(rule["currency"]) == currency
                 and rule["condition"] == condition
-                and rule["type"] == price_type
+                and rule.get("type", "sell") == price_type
             ):
                 old_threshold = rule["threshold"]
-                if old_threshold == float(threshold):
+                if old_threshold == threshold:
                     yield event.plain_result(
                         f"检测到重复的监控规则: {currency} {condition} {threshold}，请勿重复添加。"
                     )
                     return
-                rule["threshold"] = float(threshold)
+                rule["threshold"] = threshold
                 rule["last_triggered"] = False
-                await self.save_data()
+                rule.pop("notified_price", None)
+                rule.pop("notified_at", None)
+                if not await self.save_data():
+                    yield event.plain_result("保存失败，改动仅在内存中生效。")
+                    return
 
                 type_name = "结汇价" if price_type == "buy" else "购汇价"
                 yield event.plain_result(
@@ -507,12 +678,14 @@ class ICBCExchangeRatePlugin(Star):
         rule = {
             "currency": currency,
             "condition": condition,
-            "threshold": float(threshold),
+            "threshold": threshold,
             "type": price_type,
             "last_triggered": False,
         }
         session_monitors.append(rule)
-        await self.save_data()
+        if not await self.save_data():
+            yield event.plain_result("保存失败，改动仅在内存中生效。")
+            return
 
         type_name = "结汇价" if price_type == "buy" else "购汇价"
 
@@ -543,23 +716,26 @@ class ICBCExchangeRatePlugin(Star):
             yield event.plain_result("当前没有任何监控规则。")
             return
 
+        currency = self._canonical_currency(currency)
         initial_len = len(monitors[session_id])
         if price_type:
             monitors[session_id] = [
                 r
                 for r in monitors[session_id]
                 if not (
-                    r["currency"] == currency and r.get("type", "sell") == price_type
+                    self._canonical_currency(r["currency"]) == currency and r.get("type", "sell") == price_type
                 )
             ]
         else:
             monitors[session_id] = [
-                r for r in monitors[session_id] if r["currency"] != currency
+                r for r in monitors[session_id] if self._canonical_currency(r["currency"]) != currency
             ]
 
         if len(monitors[session_id]) < initial_len:
             self.data["monitors"] = monitors
-            await self.save_data()
+            if not await self.save_data():
+                yield event.plain_result("保存失败，改动仅在内存中生效。")
+                return
             if price_type:
                 type_name = "结汇价" if price_type == "buy" else "购汇价"
                 yield event.plain_result(f"已删除 {currency} 的{type_name}监控规则。")
@@ -612,7 +788,7 @@ class ICBCExchangeRatePlugin(Star):
                 + f"\n定时推送走势图: {auto_status}"
             )
 
-        if not parts:
+        if not parts and session_id not in self.data["notify_settings"]:
             yield event.plain_result("当前没有任何监控规则或曲线追踪。")
             return
 
@@ -626,6 +802,9 @@ class ICBCExchangeRatePlugin(Star):
     @filter.command("icbc_cron")
     async def set_cron(self, event: AstrMessageEvent, cron_expr: GreedyStr):
         """设置后台监控刷新频率的Cron表达式。用法: /icbc_cron 0 * * * *"""
+        if not _is_admin(event):
+            yield event.plain_result("仅管理员可修改全局设置。")
+            return
         cron_expr = cron_expr.strip().strip('"').strip("'")
         if not croniter.croniter.is_valid(cron_expr):
             yield event.plain_result(
@@ -634,7 +813,9 @@ class ICBCExchangeRatePlugin(Star):
             return
 
         self.data["cron"] = cron_expr
-        await self.save_data()
+        if not await self.save_data():
+            yield event.plain_result("保存失败，改动仅在内存中生效。")
+            return
 
         # 唤醒现有的 monitor_loop 以应用新 cron
         self._monitor_wakeup.set()
@@ -667,7 +848,9 @@ class ICBCExchangeRatePlugin(Star):
             return
 
         session_monitors.append(standard_name)
-        await self.save_data()
+        if not await self.save_data():
+            yield event.plain_result("保存失败，改动仅在内存中生效。")
+            return
 
         yield event.plain_result(
             f"已添加 {standard_name} 到汇率曲线追踪列表。\n"
@@ -695,7 +878,9 @@ class ICBCExchangeRatePlugin(Star):
         session_list.remove(target_name)
         chart_monitors[session_id] = session_list
         self.data["chart_monitors"] = chart_monitors
-        await self.save_data()
+        if not await self.save_data():
+            yield event.plain_result("保存失败，改动仅在内存中生效。")
+            return
         yield event.plain_result(f"已移除 {target_name} 的汇率曲线追踪。")
 
     @staticmethod
@@ -768,7 +953,9 @@ class ICBCExchangeRatePlugin(Star):
         chart_auto_send = self.data.get("chart_auto_send", {})
         chart_auto_send[session_id] = enabled
         self.data["chart_auto_send"] = chart_auto_send
-        await self.save_data()
+        if not await self.save_data():
+            yield event.plain_result("保存失败，改动仅在内存中生效。")
+            return
 
         chart_cron = self.data.get("chart_cron", "0 12 * * 1-5")
         if enabled:
@@ -783,6 +970,9 @@ class ICBCExchangeRatePlugin(Star):
     @filter.command("icbc_chart_cron")
     async def chart_cron_cmd(self, event: AstrMessageEvent, cron_expr: GreedyStr):
         """设置走势图定时推送频率。用法: /icbc_chart_cron 0 12 * * 1-5"""
+        if not _is_admin(event):
+            yield event.plain_result("仅管理员可修改全局设置。")
+            return
         cron_expr = cron_expr.strip().strip('"').strip("'")
         if not croniter.croniter.is_valid(cron_expr):
             yield event.plain_result(
@@ -791,7 +981,9 @@ class ICBCExchangeRatePlugin(Star):
             return
 
         self.data["chart_cron"] = cron_expr
-        await self.save_data()
+        if not await self.save_data():
+            yield event.plain_result("保存失败，改动仅在内存中生效。")
+            return
 
         # 唤醒现有的 chart_push_loop 以应用新 cron
         self._chart_wakeup.set()
@@ -1068,11 +1260,16 @@ class ICBCExchangeRatePlugin(Star):
         ]
 
     def _pending_digest_count(self, session_id: str) -> int:
-        """返回当前会话免打扰期间暂存的提醒条数（规则数 + 事件数）。"""
+        """返回当前会话免打扰期间暂存的提醒条数（触发次数 + 事件数）。"""
         digest = (self.data.get("pending_digest") or {}).get(session_id)
         if not isinstance(digest, dict):
             return 0
-        return len(digest.get("rules") or {}) + len(digest.get("events") or [])
+        return sum(
+            entry.get("count", 1)
+            if isinstance(entry, dict) and isinstance(entry.get("count"), int)
+            else 1
+            for entry in (digest.get("rules") or {}).values()
+        ) + len(digest.get("events") or [])
 
     async def _apply_notify_patch_with_notes(
         self, session_id: str, patch: dict
@@ -1332,7 +1529,7 @@ class ICBCExchangeRatePlugin(Star):
                         controller.stop()
                         return
                     if kind == "vol_status":
-                        # 查波动状态要拉牌价，可能比剩余超时还久：先续期再查。
+                        # 查询本地波动状态前续期，避免回复过程中菜单超时。
                         if not controller.future.done():
                             controller.keep(timeout=60, reset_timeout=True)
                         report = await self._volatility_report(session_id)
@@ -1719,10 +1916,10 @@ class ICBCExchangeRatePlugin(Star):
 
         只读取插件本地保存的配置与状态，不会请求工商银行实时接口。
         当用户查看自己的汇率监控规则、追踪币种、提醒开关、免打扰、波动状态或全局参数时，
-        请优先直接调用本工具，不要凭记忆猜测。若当前会话查不到规则而提示其他会话存在配置，可使用 scope='all' 查看全部会话概览。
+        请优先直接调用本工具，不要凭记忆猜测。仅管理员可使用 scope='all' 查看全部会话概览。
 
         Args:
-            scope(string): 查询范围，current（默认）查看当前会话，all 查看全部已配置会话概览。
+            scope(string): 查询范围，current（默认）查看当前会话，all 仅管理员可查看全部已配置会话概览。
             include_global_params(string): 是否附带 10 项全局防刷屏与波动加速参数，传 on 附带，留空不附带。
         """
         try:
@@ -1742,7 +1939,7 @@ class ICBCExchangeRatePlugin(Star):
         interval_minutes = self._get_cron_interval_minutes(cron_expr)
         global_chart_cron = self.data.get("chart_cron", "0 12 * * 1-5")
 
-        if resolved_scope == "all":
+        if resolved_scope == "all" and _is_admin(event):
             sessions = self._configured_sessions()
             header = [
                 f"后台检查频率：{cron_expr}（约每 {interval_minutes} 分钟一次）",
@@ -1789,7 +1986,7 @@ class ICBCExchangeRatePlugin(Star):
             (self.data.get("monitors") or {}).get(session_id)
             or (self.data.get("chart_monitors") or {}).get(session_id)
         )
-        if not has_local_targets:
+        if not has_local_targets and _is_admin(event):
             others = [
                 sid
                 for sid in self._configured_sessions()
@@ -1932,7 +2129,8 @@ class ICBCExchangeRatePlugin(Star):
                     rule["last_triggered"] = False
                     rule.pop("notified_price", None)
                     rule.pop("notified_at", None)
-                    await self.save_data()
+                    if not await self.save_data():
+                        return "保存失败，改动仅在内存中生效。"
                     return (
                         f"已更新监控规则：{standard_name} {type_name} {cond} "
                         f"{old_threshold} → {val}"
@@ -1947,7 +2145,8 @@ class ICBCExchangeRatePlugin(Star):
                     "last_triggered": False,
                 }
             )
-            await self.save_data()
+            if not await self.save_data():
+                return "保存失败，改动仅在内存中生效。"
             cron_expr = self.data.get("cron", "*/30 * * * *")
             interval_minutes = self._get_cron_interval_minutes(cron_expr)
             return (
@@ -1994,7 +2193,8 @@ class ICBCExchangeRatePlugin(Star):
                 return f"未找到 {cur_input} {type_hint}监控规则。"
 
             self.data.setdefault("monitors", {})[session_id] = remaining
-            await self.save_data()
+            if not await self.save_data():
+                return "保存失败，改动仅在内存中生效。"
             type_hint = alert_logic.PRICE_TYPE_NAMES[ptype] if ptype else "全部"
             return (
                 f"已删除 {canonical or cur_input} 的 {removed} 条{type_hint}监控规则，"
@@ -2044,7 +2244,8 @@ class ICBCExchangeRatePlugin(Star):
             if standard_name in session_charts:
                 return f"{standard_name} 已在当前会话的曲线追踪列表中，无需重复添加。"
             session_charts.append(standard_name)
-            await self.save_data()
+            if not await self.save_data():
+                return "保存失败，改动仅在内存中生效。"
             return (
                 f"已将 {standard_name} 加入当前会话的汇率曲线追踪列表，"
                 "后台将按定时检查频率持续采集历史走势数据。"
@@ -2073,7 +2274,8 @@ class ICBCExchangeRatePlugin(Star):
                 return f"未找到 {cur_input} 的曲线追踪记录。"
             session_list.remove(target_name)
             self.data.setdefault("chart_monitors", {})[session_id] = session_list
-            await self.save_data()
+            if not await self.save_data():
+                return "保存失败，改动仅在内存中生效。"
             return f"已移除 {target_name} 的汇率曲线追踪。"
 
         if act in ("send_chart", "chart", "view", "发图", "查看走势图", "走势图"):
@@ -2122,10 +2324,13 @@ class ICBCExchangeRatePlugin(Star):
             except ValueError as e:
                 return f"修改定时推送失败：{e}"
             tracked = (self.data.get("chart_monitors") or {}).get(session_id) or []
+            if is_on is None:
+                return "修改定时推送失败：请提供 on 或 off。"
             if is_on and not tracked:
                 return "当前会话还没有曲线追踪币种，请先添加追踪后再开启定时推送。"
             self.data.setdefault("chart_auto_send", {})[session_id] = is_on
-            await self.save_data()
+            if not await self.save_data():
+                return "保存失败，改动仅在内存中生效。"
             self._chart_wakeup.set()
             if is_on:
                 return (
@@ -2139,10 +2344,15 @@ class ICBCExchangeRatePlugin(Star):
                 return "修改推送时间失败：请提供 5 段 Cron 表达式（或传 default 恢复默认）。"
             scope_val = str(scope or "session").strip().lower()
             if scope_val in ("global", "全局"):
+                if not _is_admin(event):
+                    return "仅管理员可修改全局设置。"
+                if raw_cron.lower() in ("default", "reset", "默认", "恢复默认"):
+                    raw_cron = "0 12 * * 1-5"
                 if not croniter.croniter.is_valid(raw_cron):
                     return f"修改失败：Cron 表达式不合法（{raw_cron}）。"
                 self.data["chart_cron"] = raw_cron
-                await self.save_data()
+                if not await self.save_data():
+                    return "保存失败，改动仅在内存中生效。"
                 self._chart_wakeup.set()
                 return f"已将全局默认走势图推送时间修改为：{raw_cron}。"
             if scope_val not in ("session", "current", "当前", "本会话"):
@@ -2152,7 +2362,8 @@ class ICBCExchangeRatePlugin(Star):
             overrides = self.data.setdefault("chart_cron_by_session", {})
             if raw_cron.lower() in ("default", "reset", "默认", "恢复默认"):
                 overrides.pop(session_id, None)
-                await self.save_data()
+                if not await self.save_data():
+                    return "保存失败，改动仅在内存中生效。"
                 self._chart_wakeup.set()
                 return (
                     f"已恢复当前会话为全局默认推送计划：{self._chart_cron_for(session_id)}。"
@@ -2160,7 +2371,8 @@ class ICBCExchangeRatePlugin(Star):
             if not croniter.croniter.is_valid(raw_cron):
                 return f"修改失败：Cron 表达式不合法（{raw_cron}）。"
             overrides[session_id] = raw_cron
-            await self.save_data()
+            if not await self.save_data():
+                return "保存失败，改动仅在内存中生效。"
             self._chart_wakeup.set()
             return f"已将当前会话的走势图推送时间修改为：{raw_cron}。"
 
@@ -2178,14 +2390,15 @@ class ICBCExchangeRatePlugin(Star):
     ) -> str:
         """修改全局后台监控刷新频率（Cron）或全局防刷屏/波动加速参数。
 
-        注意：本工具修改的配置为全局生效，会影响所有会话。留空的参数保持原值不变。
+        注意：仅管理员可用。本工具修改的配置为全局生效，会影响所有会话。留空的参数保持原值不变。
 
         Args:
             monitor_cron(string): 后台监控刷新频率的 5 段 Cron 表达式（如 */30 * * * *、0 * * * *）；留空表示不修改。
             param_name(string): 全局提醒参数名，支持中文名（缓冲、步长、窗口、触发、退出、确认、间隔、时长、冷却、转折）或英文键名（如 trigger_pct、rearm_pct）；留空表示不修改。
             param_value(string): 与 param_name 对应的参数数值；留空表示不修改。
         """
-        del event
+        if not _is_admin(event):
+            return "仅管理员可修改全局设置。"
         raw_cron = str(monitor_cron or "").strip().strip('"').strip("'")
         has_cron = bool(raw_cron)
         has_name = alert_logic._is_given(param_name)
@@ -2212,21 +2425,22 @@ class ICBCExchangeRatePlugin(Star):
                 return f"修改全局参数失败：{e}"
 
         summaries: list[str] = []
+        changes = {}
         if has_cron:
-            self.data["cron"] = raw_cron
-            self._monitor_wakeup.set()
+            changes["cron"] = raw_cron
             interval_minutes = self._get_cron_interval_minutes(raw_cron)
             summaries.append(
                 f"后台监控刷新频率已修改为 {raw_cron}（约每 {interval_minutes} 分钟一次）"
             )
         if merged_params is not None:
-            self.data["alert_params"] = merged_params
+            changes["alert_params"] = merged_params
             spec = alert_logic.ALERT_PARAM_SPECS[resolved_key]
             summaries.append(
                 f"全局参数「{spec[4]}（{resolved_key}）」已设为 {merged_params[resolved_key]:g} {spec[5]}"
             )
 
-        await self.save_data()
+        if not await self._save_settings(changes):
+            return "全局设置保存失败。"
         return "；".join(summaries) + "。（全局生效）"
 
     @filter.command("icbc_antispam")
@@ -2237,7 +2451,11 @@ class ICBCExchangeRatePlugin(Star):
         if not session_id or enabled is None:
             yield event.plain_result("用法: /icbc_antispam on 或 /icbc_antispam off")
             return
-        await self._update_notify(session_id, {"anti_spam": enabled})
+        try:
+            await self._update_notify(session_id, {"anti_spam": enabled})
+        except ValueError as e:
+            yield event.plain_result(str(e))
+            return
         if enabled:
             params = self._alert_params()
             yield event.plain_result(
@@ -2293,7 +2511,11 @@ class ICBCExchangeRatePlugin(Star):
                 )
                 return
             patch["quiet_start"], patch["quiet_end"] = rng
-        settings = await self._update_notify(session_id, patch)
+        try:
+            settings = await self._update_notify(session_id, patch)
+        except ValueError as e:
+            yield event.plain_result(str(e))
+            return
         if enabled:
             yield event.plain_result(
                 f"已开启免打扰：{settings['quiet_start']}-{settings['quiet_end']} "
@@ -2318,7 +2540,11 @@ class ICBCExchangeRatePlugin(Star):
                     "用法: /icbc_vol on、/icbc_vol off 或 /icbc_vol"
                 )
                 return
-            await self._update_notify(session_id, {"volatility": enabled})
+            try:
+                await self._update_notify(session_id, {"volatility": enabled})
+            except ValueError as e:
+                yield event.plain_result(str(e))
+                return
             if not enabled:
                 yield event.plain_result("已关闭波动提醒。")
                 return
@@ -2348,17 +2574,18 @@ class ICBCExchangeRatePlugin(Star):
             f"{params['cooldown_minutes']} 分钟；转折幅度 {params['reversal_pct']:g}%",
         ]
 
-        rates = await self.fetch_exchange_rates()
-        interest = self._currency_interest(rates) if rates else {}
-        names = [name for name, sessions in interest.items() if session_id in sessions]
+        names = self._session_currencies(session_id)
         if not names:
             lines.append("当前会话没有可用的监控或追踪币种。")
             return "\n".join(lines)
 
-        vstates = self.data.get("volatility_state") or {}
         for name in names:
-            vstate = vstates.get(name) or {}
-            types = interest[name][session_id] or {"sell", "buy"}
+            vstate = alert_logic.normalize_volatility_state(self._volatility_state_for(name))
+            types = {
+                rule.get("type", "sell")
+                for rule in self.data["monitors"].get(session_id, [])
+                if self._canonical_currency(rule.get("currency")) == name
+            } or {"sell", "buy"}
             if vstate.get("mode") == "fast":
                 mode = f"加速中（{alert_logic.short_time(vstate.get('since'))} 起）"
             else:
@@ -2406,6 +2633,9 @@ class ICBCExchangeRatePlugin(Star):
             yield event.plain_result("\n".join(lines))
             return
 
+        if not _is_admin(event):
+            yield event.plain_result("仅管理员可修改全局设置。")
+            return
         key = alert_logic.PARAM_ALIASES.get(name.strip(), name.strip())
         if key not in alert_logic.ALERT_PARAM_SPECS:
             names = "、".join(alert_logic.PARAM_ALIASES)
@@ -2419,8 +2649,9 @@ class ICBCExchangeRatePlugin(Star):
         except ValueError as e:
             yield event.plain_result(str(e))
             return
-        self.data["alert_params"] = merged
-        await self.save_data()
+        if not await self._save_settings({"alert_params": merged}):
+            yield event.plain_result("全局参数保存失败。")
+            return
         spec = alert_logic.ALERT_PARAM_SPECS[key]
         yield event.plain_result(f"已将{spec[4]}设为 {merged[key]:g} {spec[5]}。")
 
@@ -2446,7 +2677,9 @@ class ICBCExchangeRatePlugin(Star):
             try:
                 buy_price = float(target_rate.get("foreignBuy", 0))
                 sell_price = float(target_rate.get("foreignSell", 0))
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, OverflowError):
+                continue
+            if not all(math.isfinite(p) and p > 0 for p in (buy_price, sell_price)):
                 continue
 
             record = {
@@ -2500,7 +2733,9 @@ class ICBCExchangeRatePlugin(Star):
             try:
                 buy_price = float(target_rate.get("foreignBuy", 0))
                 sell_price = float(target_rate.get("foreignSell", 0))
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, OverflowError):
+                continue
+            if not all(math.isfinite(p) for p in (buy_price, sell_price)):
                 continue
 
             if cur_name not in price_extremes:
@@ -2669,12 +2904,13 @@ class ICBCExchangeRatePlugin(Star):
 
     async def _update_notify(self, session_id: str, patch: dict) -> dict:
         """校验并保存会话提醒设置的局部更新，返回更新后的生效值。"""
-        clean = alert_logic.validate_notify_patch(patch)
-        store = self.data.setdefault("notify_settings", {})
-        merged = dict(store.get(session_id) or {})
-        merged.update(clean)
-        store[session_id] = merged
-        await self.save_data()
+        clean = alert_logic.validate_notify_patch(patch, self._notify_for(session_id))
+        store = self.data["notify_settings"]
+        merged = {**store.get(session_id, {}), **clean}
+        if not await self._save_settings(
+            {"notify_settings": {**store, session_id: merged}}
+        ):
+            raise ValueError("提醒设置保存失败。")
         return alert_logic.effective_notify(merged)
 
     def _currency_interest(self, rates: list) -> dict[str, dict[str, set]]:
@@ -2706,10 +2942,12 @@ class ICBCExchangeRatePlugin(Star):
                 )
         return interest
 
-    def _any_fast(self) -> bool:
+    def _any_fast(self, rates: list) -> bool:
+        # 缺报价时保留加速状态，但不能因此无限高频请求。
+        available = {rate.get("currencyCHName") for rate in rates}
         return any(
-            isinstance(item, dict) and item.get("mode") == "fast"
-            for item in (self.data.get("volatility_state") or {}).values()
+            name in available and isinstance(item, dict) and item.get("mode") == "fast"
+            for name, item in (self.data.get("volatility_state") or {}).items()
         )
 
     def _digest_for(self, session_id: str, settings: dict, now: datetime) -> dict:
@@ -2719,7 +2957,7 @@ class ICBCExchangeRatePlugin(Star):
         return digests[session_id]
 
     async def _check_and_notify_monitors(
-        self, rates: list, now: datetime, outbox: dict[str, list[str]]
+        self, rates: list, now: datetime, outbox: dict[str, list[str | _PendingRule]]
     ):
         """检查阈值规则；需要提醒的消息放入 outbox，免打扰期间写入汇总。"""
         monitors = self.data.get("monitors", {})
@@ -2744,37 +2982,34 @@ class ICBCExchangeRatePlugin(Star):
                 )
                 try:
                     price = float(target_rate.get(field_key, 0))
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     continue
-                if price <= 0:
+                if not math.isfinite(price) or price <= 0:
                     continue
 
-                before = (
-                    rule.get("last_triggered"),
-                    rule.get("notified_price"),
-                    rule.get("notified_at"),
-                )
                 base = rule.get("notified_price")
+                candidate = rule.copy()
                 kind = alert_logic.evaluate_rule(
-                    rule,
+                    candidate,
                     price,
                     now,
                     settings["anti_spam"],
                     settings["repeat_hours"],
                     params,
                 )
-                after = (
-                    rule.get("last_triggered"),
-                    rule.get("notified_price"),
-                    rule.get("notified_at"),
-                )
-                if before != after:
+                if (quiet or not kind) and candidate != rule:
+                    rule.clear()
+                    rule.update(candidate)
                     is_changed = True
 
                 name = target_rate.get("currencyCHName") or rule["currency"]
                 if quiet:
                     # 免打扰期间：有新提醒时建立汇总条目，之后每次检查更新期间极值
-                    key = f"{name}|{price_type}|{rule['condition']}"
+                    if rule.get("threshold") is None:
+                        continue
+                    key = alert_logic.digest_rule_key(
+                        rule["currency"], price_type, rule["condition"], rule["threshold"]
+                    )
                     if kind:
                         digest = self._digest_for(session_id, settings, now)
                     else:
@@ -2794,10 +3029,11 @@ class ICBCExchangeRatePlugin(Star):
                     ):
                         is_changed = True
                 elif kind:
+                    text = alert_logic.format_rule_message(
+                        kind, name, type_name, candidate, price, base
+                    )
                     outbox.setdefault(session_id, []).append(
-                        alert_logic.format_rule_message(
-                            kind, name, type_name, rule, price, base
-                        )
+                        _PendingRule(text, rule, rule.copy(), candidate)
                     )
 
         # 所有规则遍历完毕后统一保存一次
@@ -2805,7 +3041,7 @@ class ICBCExchangeRatePlugin(Star):
             await self.save_data()
 
     async def _process_volatility(
-        self, rates: list, now: datetime, outbox: dict[str, list[str]]
+        self, rates: list, now: datetime, outbox: dict[str, list[str | _PendingRule]]
     ):
         """记录近期明细、计算窗口涨跌幅、切换加速模式并识别转折。"""
         params = self._alert_params()
@@ -2813,6 +3049,7 @@ class ICBCExchangeRatePlugin(Star):
         ticks_all = self.data.setdefault("recent_ticks", {})
         vstates = self.data.setdefault("volatility_state", {})
 
+        changed = False
         for name, sessions in interest.items():
             rate = self._find_rate_by_currency(rates, name)
             if not rate:
@@ -2820,9 +3057,9 @@ class ICBCExchangeRatePlugin(Star):
             try:
                 buy = float(rate.get("foreignBuy", 0))
                 sell = float(rate.get("foreignSell", 0))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 continue
-            if buy <= 0 or sell <= 0:
+            if not all(math.isfinite(p) and p > 0 for p in (buy, sell)):
                 continue
 
             publish = (
@@ -2830,11 +3067,14 @@ class ICBCExchangeRatePlugin(Star):
             ).strip()
             ticks = ticks_all.setdefault(name, [])
             # 牌价未重新发布时不追加明细，也不参与转折判断
+            previous_count = len(ticks)
             appended = alert_logic.append_tick(ticks, now, buy, sell, publish)
 
-            vstate = vstates.setdefault(name, alert_logic.new_volatility_state())
-            for key, value in alert_logic.new_volatility_state().items():
-                vstate.setdefault(key, value)
+            vstate = vstates.get(name)
+            if not isinstance(vstate, dict):
+                vstate = vstates[name] = {}
+            previous = vstate.copy()
+            vstate.update(alert_logic.normalize_volatility_state(previous))
 
             pct_buy, pct_sell = alert_logic.window_change(
                 ticks, now, params["window_minutes"]
@@ -2850,12 +3090,15 @@ class ICBCExchangeRatePlugin(Star):
                 for sid, types in sessions.items()
                 if self._notify_for(sid)["volatility"]
             }
+            was_fast = vstate.get("mode") == "fast"
             event = alert_logic.update_mode(
                 vstate, abs(change), now, params, bool(subscribers)
             )
 
             turns = {}
-            if appended:
+            if event == "enter":
+                vstate.update(buy={}, sell={})
+            if appended and (was_fast or vstate["mode"] == "fast"):
                 for ptype, price in (("buy", buy), ("sell", sell)):
                     turn = alert_logic.update_zigzag(
                         vstate.setdefault(ptype, {}),
@@ -2866,8 +3109,9 @@ class ICBCExchangeRatePlugin(Star):
                     if turn:
                         turns[ptype] = turn
 
-            report_turns = turns and vstate["mode"] == "fast"
-            if not event and not report_turns:
+            if appended or previous_count != len(ticks) or previous != vstate:
+                changed = True
+            if not event and not turns:
                 continue
 
             type_label = alert_logic.PRICE_TYPE_NAMES[change_type]
@@ -2887,7 +3131,7 @@ class ICBCExchangeRatePlugin(Star):
                         f"波动提醒: {name} 加速已满 {params['max_fast_minutes']} 分钟，"
                         f"恢复常规检查频率"
                     )
-                if report_turns:
+                if turns:
                     for ptype in ("sell", "buy"):
                         if ptype in turns and (not types or ptype in types):
                             lines.append(
@@ -2910,29 +3154,50 @@ class ICBCExchangeRatePlugin(Star):
                 else:
                     outbox.setdefault(session_id, []).extend(lines)
 
-        # 已无人关注的币种不再保留明细与状态
-        for name in [key for key in ticks_all if key not in interest]:
-            del ticks_all[name]
-        for name in [key for key in vstates if key not in interest]:
-            del vstates[name]
+        # 当次缺报价不代表用户取消了关注。
+        referenced = set(interest)
+        for sid in set(self.data["monitors"]) | set(self.data["chart_monitors"]):
+            referenced.update(self._session_currencies(sid))
+        for store in (ticks_all, vstates):
+            for name in store.keys() - referenced:
+                if self._canonical_currency(name) not in referenced:
+                    del store[name]
+                    changed = True
+        if changed:
+            await self.save_data()
 
-        await self.save_data()
-
-    async def _deliver_outbox(self, outbox: dict[str, list[str]]):
+    async def _deliver_outbox(self, outbox: dict[str, list[str | _PendingRule]]):
         """发送本次检查产生的提醒；开启防刷屏的会话合并为一条消息。"""
+        changed = False
         for session_id, messages in outbox.items():
             if not messages:
                 continue
-            settings = self._notify_for(session_id)
-            chunks = ["\n\n".join(messages)] if settings["anti_spam"] else messages
-            for text in chunks:
-                logger.info(f"触发推送给 {session_id}: {text}")
+            batches = (
+                [messages]
+                if self._notify_for(session_id)["anti_spam"]
+                else [[m] for m in messages]
+            )
+            for batch in batches:
+                text = "\n\n".join(
+                    m.text if isinstance(m, _PendingRule) else m for m in batch
+                )
                 try:
-                    await self.context.send_message(
+                    sent = await self.context.send_message(
                         session_id, MessageChain(chain=[Plain(text)])
                     )
+                    if sent is False:
+                        logger.error(f"未找到消息推送平台: {session_id}")
+                        continue
                 except Exception as e:
                     logger.error(f"消息推送失败: {e}")
+                    continue
+                for item in batch:
+                    # 投递期间用户可能修改了阈值，不能覆盖新规则。
+                    if isinstance(item, _PendingRule) and item.rule == item.before:
+                        item.rule.update(item.after)
+                        changed = True
+        if changed:
+            await self.save_data()
 
     def _price_lookup(self, rates: list):
         """返回 price_of(currency, type)，供汇总消息查询当前价。"""
@@ -2946,9 +3211,9 @@ class ICBCExchangeRatePlugin(Star):
             field = self._PRICE_TYPE_MAP.get(price_type, ("foreignSell", ""))[0]
             try:
                 value = float(rate.get(field, 0))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return None
-            return value if value > 0 else None
+            return value if math.isfinite(value) and value > 0 else None
 
         return price_of
 
@@ -2962,16 +3227,18 @@ class ICBCExchangeRatePlugin(Star):
         for session_id in list(digests):
             if alert_logic.quiet_active(self._notify_for(session_id), now):
                 continue
-            digest = digests.pop(session_id)
-            changed = True
-            if alert_logic.digest_is_empty(digest):
-                continue
-            text = alert_logic.format_digest(digest, price_of)
-            logger.info(f"免打扰汇总推送给 {session_id}")
+            digest = digests[session_id]
             try:
-                await self.context.send_message(
-                    session_id, MessageChain(chain=[Plain(text)])
-                )
+                if not alert_logic.digest_is_empty(digest):
+                    text = alert_logic.format_digest(digest, price_of)
+                    sent = await self.context.send_message(
+                        session_id, MessageChain(chain=[Plain(text)])
+                    )
+                    if sent is False:
+                        logger.error(f"未找到汇总推送平台: {session_id}")
+                        continue
+                del digests[session_id]
+                changed = True
             except Exception as e:
                 logger.error(f"免打扰汇总推送失败 ({session_id}): {e}")
         if changed:
@@ -3002,7 +3269,7 @@ class ICBCExchangeRatePlugin(Star):
                 rates = await self.fetch_exchange_rates()
 
                 if rates:
-                    outbox: dict[str, list[str]] = {}
+                    outbox: dict[str, list[str | _PendingRule]] = {}
                     # 走势图数据只在定时检查时采集，加速期间的数据不影响曲线
                     if is_cron_tick:
                         await self._collect_chart_data(rates)
@@ -3025,7 +3292,7 @@ class ICBCExchangeRatePlugin(Star):
                     next_cron = croniter.croniter(cron_expr, now).get_next(datetime)
                 wake_at = next_cron
                 # 获取失败时不按加速间隔重试，避免接口异常时请求更密集
-                if rates and self._any_fast():
+                if rates and self._any_fast(rates):
                     fast_at = now + timedelta(
                         minutes=self._alert_params()["fast_interval_minutes"]
                     )
@@ -3130,11 +3397,17 @@ class ICBCExchangeRatePlugin(Star):
         # 避免历史遗留的裸会话 ID（如纯数字）混进下拉与默认选中项
         sessions = sorted(
             umo
-            for umo in set(monitors) | set(chart_monitors) | set(chart_auto_send)
+            for umo in set(monitors)
+            | set(chart_monitors)
+            | set(self.data["notify_settings"])
             if isinstance(umo, str)
             and len(umo.strip().split(":", 2)) == 3
             and all(umo.strip().split(":", 2))
-            and ((monitors.get(umo) or []) or (chart_monitors.get(umo) or []))
+            and (
+                monitors.get(umo)
+                or chart_monitors.get(umo)
+                or umo in self.data["notify_settings"]
+            )
         )
         return json_response(
             {
@@ -3191,7 +3464,7 @@ class ICBCExchangeRatePlugin(Star):
                 for sid, value in notify.items()
             },
             "pending_digest": {
-                sid: len(item.get("rules") or {}) + len(item.get("events") or [])
+                sid: self._pending_digest_count(sid)
                 for sid, item in digests.items()
                 if isinstance(item, dict)
             },
@@ -3227,7 +3500,7 @@ class ICBCExchangeRatePlugin(Star):
     async def page_get_umo_options(self):
         """返回数据文件中真正配置过内容的会话标识（UMO）。
 
-        只统计「有监控规则」或「有曲线追踪」的会话，空规则列表与格式非法的键
+        统计有监控规则、曲线追踪或提醒设置的会话，无配置与格式非法的键
         （例如缺少冒号的纯用户 ID）会被忽略，保证下拉里只出现有用的会话。
         """
         monitors = self.data.get("monitors") or {}
@@ -3236,8 +3509,9 @@ class ICBCExchangeRatePlugin(Star):
         display_names = await self._get_umo_display_names()
 
         sessions = []
-        # 两类配置的键合并去重，再按是否有内容过滤
-        for umo in list(monitors) + [k for k in chart_monitors if k not in monitors]:
+        for umo in dict.fromkeys(
+            [*monitors, *chart_monitors, *self.data["notify_settings"]]
+        ):
             if not isinstance(umo, str):
                 continue
             parts = umo.strip().split(":", 2)
@@ -3246,7 +3520,7 @@ class ICBCExchangeRatePlugin(Star):
 
             rules = monitors.get(umo) or []
             charts = chart_monitors.get(umo) or []
-            if not rules and not charts:
+            if not rules and not charts and umo not in self.data["notify_settings"]:
                 continue
 
             sessions.append(
@@ -3520,11 +3794,9 @@ class ICBCExchangeRatePlugin(Star):
         if condition not in ("高于", "低于"):
             return error_response("条件只能为高于或低于。")
         try:
-            threshold = float(payload.get("threshold"))
-        except (TypeError, ValueError):
-            return error_response("阈值必须是数字。")
-        if threshold <= 0:
-            return error_response("阈值必须大于 0。")
+            threshold = alert_logic.parse_positive_threshold(payload.get("threshold"))
+        except ValueError as e:
+            return error_response(str(e))
 
         rates = await self.fetch_exchange_rates()
         matched = self._find_rate_by_currency(rates, currency) if rates else None
@@ -3538,12 +3810,14 @@ class ICBCExchangeRatePlugin(Star):
         session_rules = self.data.setdefault("monitors", {}).setdefault(session_id, [])
         for rule in session_rules:
             if (
-                rule["currency"] == currency
+                self._canonical_currency(rule["currency"]) == currency
                 and rule["condition"] == condition
-                and rule.get("type") == price_type
+                and rule.get("type", "sell") == price_type
             ):
                 rule["threshold"] = threshold
                 rule["last_triggered"] = False
+                rule.pop("notified_price", None)
+                rule.pop("notified_at", None)
                 action = "更新"
                 break
         else:
@@ -3558,7 +3832,8 @@ class ICBCExchangeRatePlugin(Star):
             )
             action = "添加"
 
-        await self.save_data()
+        if not await self.save_data():
+            return error_response("保存失败，改动仅在内存中生效。")
         logger.info(
             f"WebUI {action}监控规则: {session_id} {currency} {condition} {threshold}"
         )
@@ -3581,19 +3856,25 @@ class ICBCExchangeRatePlugin(Star):
             return error_response("缺少会话标识或币种名称。")
 
         session_rules = self.data.get("monitors", {}).get(session_id, [])
+        condition = payload.get("condition")
+        if condition not in ("高于", "低于"):
+            return error_response("请指定要删除的监控条件。")
+        currency = self._canonical_currency(currency)
         remaining = [
             rule
             for rule in session_rules
             if not (
-                rule["currency"] == currency
-                and (price_type is None or rule.get("type") == price_type)
+                self._canonical_currency(rule["currency"]) == currency
+                and rule.get("condition") == condition
+                and rule.get("type", "sell") == price_type
             )
         ]
         if len(remaining) == len(session_rules):
             return error_response(f"未找到 {currency} 的对应监控规则。")
 
         self.data.setdefault("monitors", {})[session_id] = remaining
-        await self.save_data()
+        if not await self.save_data():
+            return error_response("保存失败，改动仅在内存中生效。")
         logger.info(f"WebUI 删除监控规则: {session_id} {currency}")
         return json_response({"monitors": self.data.get("monitors", {})})
 
@@ -3612,17 +3893,9 @@ class ICBCExchangeRatePlugin(Star):
         if not standard_name:
             # 牌价接口暂时不可用时，允许继续操作本地已有的币种，
             # 避免因外部接口故障导致无法管理已追踪的币种
-            known = set(self.data.get("chart_data") or {})
-            known.update(self.data.get("price_extremes") or {})
-            for rules in (self.data.get("monitors") or {}).values():
-                for rule in rules or []:
-                    if rule.get("currency"):
-                        known.add(rule["currency"])
-            for names in (self.data.get("chart_monitors") or {}).values():
-                known.update(names or [])
-
-            if currency in known:
-                standard_name = currency
+            canonical = self._canonical_currency(currency)
+            if canonical in self._local_known_currencies():
+                standard_name = canonical
             else:
                 return error_response(
                     f"未找到币种「{currency}」的实时牌价，请核对名称。"
@@ -3631,11 +3904,14 @@ class ICBCExchangeRatePlugin(Star):
         session_charts = self.data.setdefault("chart_monitors", {}).setdefault(
             session_id, []
         )
-        if standard_name in session_charts:
+        if any(
+            self._canonical_currency(item) == standard_name for item in session_charts
+        ):
             return error_response(f"{standard_name} 已在曲线追踪列表中。")
 
         session_charts.append(standard_name)
-        await self.save_data()
+        if not await self.save_data():
+            return error_response("保存失败，改动仅在内存中生效。")
         logger.info(f"WebUI 添加曲线追踪: {session_id} {standard_name}")
         return json_response({"chart_monitors": self.data.get("chart_monitors", {})})
 
@@ -3649,7 +3925,14 @@ class ICBCExchangeRatePlugin(Star):
             return error_response("缺少会话标识或币种名称。")
 
         session_charts = self.data.get("chart_monitors", {}).get(session_id, [])
-        target = currency if currency in session_charts else None
+        target = next(
+            (
+                item
+                for item in session_charts
+                if self._canonical_currency(item) == self._canonical_currency(currency)
+            ),
+            None,
+        )
         if target is None:
             standard_name = await self._resolve_currency_name(currency)
             if standard_name in session_charts:
@@ -3659,7 +3942,8 @@ class ICBCExchangeRatePlugin(Star):
 
         session_charts.remove(target)
         self.data.setdefault("chart_monitors", {})[session_id] = session_charts
-        await self.save_data()
+        if not await self.save_data():
+            return error_response("保存失败，改动仅在内存中生效。")
         logger.info(f"WebUI 移除曲线追踪: {session_id} {target}")
         return json_response({"chart_monitors": self.data.get("chart_monitors", {})})
 
@@ -3675,14 +3959,13 @@ class ICBCExchangeRatePlugin(Star):
         """修改轮询频率、推送频率与自动推送开关。"""
         payload = await request.json(default={})
         changed = []
+        changes = {}
 
         if "cron" in payload:
             cron_expr = str(payload.get("cron", "")).strip().strip('"').strip("'")
             if not croniter.croniter.is_valid(cron_expr):
                 return error_response("监控轮询的 Cron 表达式不合法。")
-            self.data["cron"] = cron_expr
-            # 唤醒后台任务，让新的 cron 立即生效
-            self._monitor_wakeup.set()
+            changes["cron"] = cron_expr
             changed.append("监控轮询")
 
         if "chart_cron" in payload and payload.get("session_id"):
@@ -3691,7 +3974,9 @@ class ICBCExchangeRatePlugin(Star):
             if not session_id:
                 return error_response("缺少会话标识。")
             cron_expr = str(payload.get("chart_cron", "")).strip().strip('"').strip("'")
-            overrides = self.data.setdefault("chart_cron_by_session", {})
+            overrides = changes.setdefault(
+                "chart_cron_by_session", self.data["chart_cron_by_session"].copy()
+            )
             if not cron_expr:
                 if overrides.pop(session_id, None) is not None:
                     changed.append("会话推送频率")
@@ -3700,24 +3985,26 @@ class ICBCExchangeRatePlugin(Star):
                     return error_response("走势图推送的 Cron 表达式不合法。")
                 overrides[session_id] = cron_expr
                 changed.append("会话推送频率")
-            self._chart_wakeup.set()
         elif "chart_cron" in payload:
             # 全局默认推送时间
             cron_expr = str(payload.get("chart_cron", "")).strip().strip('"').strip("'")
             if not croniter.croniter.is_valid(cron_expr):
                 return error_response("走势图推送的 Cron 表达式不合法。")
-            self.data["chart_cron"] = cron_expr
-            self._chart_wakeup.set()
+            changes["chart_cron"] = cron_expr
             changed.append("走势图默认推送频率")
 
         if "session_id" in payload and "chart_auto_send" in payload:
             session_id = str(payload.get("session_id", "")).strip()
             if not session_id:
                 return error_response("缺少会话标识。")
-            enabled = bool(payload.get("chart_auto_send"))
+            enabled = payload["chart_auto_send"]
+            if not isinstance(enabled, bool):
+                return error_response("自动推送开关必须为布尔值。")
             if enabled and not self.data.get("chart_monitors", {}).get(session_id):
                 return error_response("该会话还没有曲线追踪，无法开启自动推送。")
-            self.data.setdefault("chart_auto_send", {})[session_id] = enabled
+            changes.setdefault("chart_auto_send", self.data["chart_auto_send"].copy())[
+                session_id
+            ] = enabled
             changed.append("自动推送开关")
 
         if "alert_params" in payload:
@@ -3727,7 +4014,7 @@ class ICBCExchangeRatePlugin(Star):
                 )
             except ValueError as e:
                 return error_response(str(e))
-            self.data["alert_params"] = merged
+            changes["alert_params"] = merged
             changed.append("提醒参数")
 
         if "notify" in payload:
@@ -3735,21 +4022,31 @@ class ICBCExchangeRatePlugin(Star):
             if not session_id:
                 return error_response("缺少会话标识。")
             try:
-                clean = alert_logic.validate_notify_patch(payload.get("notify"))
+                clean = alert_logic.validate_notify_patch(
+                    payload.get("notify"), self._notify_for(session_id)
+                )
             except ValueError as e:
                 return error_response(str(e))
-            store = self.data.setdefault("notify_settings", {})
+            store = changes.setdefault(
+                "notify_settings", self.data["notify_settings"].copy()
+            )
             store[session_id] = {**(store.get(session_id) or {}), **clean}
             changed.append("提醒设置")
 
         if not changed:
             return error_response("没有需要保存的设置项。")
 
-        await self.save_data()
+        if not await self._save_settings(changes):
+            return error_response("设置保存失败。")
         logger.info(f"WebUI 更新设置: {', '.join(changed)}")
         return json_response(
             {
                 "changed": changed,
+                "quiet_active": alert_logic.quiet_active(
+                    self._notify_for(session_id), datetime.now()
+                )
+                if "notify" in payload
+                else None,
                 "cron": self.data.get("cron", ""),
                 "chart_cron": self.data.get("chart_cron", ""),
                 "chart_cron_by_session": self.data.get("chart_cron_by_session", {}),

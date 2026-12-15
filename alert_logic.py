@@ -93,29 +93,29 @@ def effective_notify(raw) -> dict:
     result = dict(DEFAULT_NOTIFY_SETTINGS)
     if not isinstance(raw, dict):
         return result
-    for key in ("anti_spam", "quiet_enabled", "volatility"):
+    for key in ("anti_spam", "quiet_enabled", "volatility", "repeat_hours"):
         if key in raw:
-            result[key] = bool(raw[key])
-    try:
-        hours = float(raw.get("repeat_hours", result["repeat_hours"]))
-        if 0 <= hours <= 72:
-            result["repeat_hours"] = hours
-    except (TypeError, ValueError, OverflowError):
-        pass
+            try:
+                result.update(validate_notify_patch({key: raw[key]}))
+            except ValueError:
+                continue
     if parse_quiet_range(f"{raw.get('quiet_start', '')}-{raw.get('quiet_end', '')}"):
         result["quiet_start"] = parse_hhmm(raw["quiet_start"]).strftime("%H:%M")
         result["quiet_end"] = parse_hhmm(raw["quiet_end"]).strftime("%H:%M")
     return result
 
 
-def validate_notify_patch(patch: dict) -> dict:
+def validate_notify_patch(patch: dict, current=None) -> dict:
     """校验会话设置的局部更新，返回规范化后的字段；非法时抛出 ValueError。"""
     if not isinstance(patch, dict):
         raise ValueError("提醒设置格式不正确。")
     clean = {}
     for key in ("anti_spam", "quiet_enabled", "volatility"):
         if key in patch:
-            clean[key] = bool(patch[key])
+            switch = parse_switch_value(patch[key])
+            if switch is None:
+                raise ValueError("请提供 on 或 off。")
+            clean[key] = switch
     if "repeat_hours" in patch:
         # bool 是 int 的子类，float(True) 会变成 1.0，必须在转换前拒绝
         if isinstance(patch["repeat_hours"], bool):
@@ -130,9 +130,8 @@ def validate_notify_patch(patch: dict) -> dict:
             raise ValueError("重复提醒间隔应在 0 到 72 小时之间。")
         clean["repeat_hours"] = hours
     if "quiet_start" in patch or "quiet_end" in patch:
-        rng = parse_quiet_range(
-            f"{patch.get('quiet_start', '')}-{patch.get('quiet_end', '')}"
-        )
+        times = {**DEFAULT_NOTIFY_SETTINGS, **(current or {}), **patch}
+        rng = parse_quiet_range(f"{times['quiet_start']}-{times['quiet_end']}")
         if rng is None:
             raise ValueError("免打扰时段格式应为 HH:MM，且起止时间不能相同。")
         clean["quiet_start"], clean["quiet_end"] = rng
@@ -163,8 +162,10 @@ def validate_param(key: str, value):
     _, low, high, is_int, label, unit = ALERT_PARAM_SPECS[key]
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ValueError(f"{label}必须是数字。") from None
+    if isinstance(value, bool) or not math.isfinite(number):
+        raise ValueError(f"{label}必须是有限数字。")
     if is_int:
         if number != int(number):
             raise ValueError(f"{label}必须是整数。")
@@ -240,7 +241,12 @@ def evaluate_rule(
     关闭防刷屏时与旧版行为一致：只要越线，每次检查都返回 trigger。
     """
     condition = rule.get("condition")
-    threshold = float(rule.get("threshold", 0))
+    try:
+        threshold = parse_positive_threshold(rule.get("threshold"))
+    except ValueError:
+        return None
+    if not math.isfinite(price) or price <= 0:
+        return None
     triggered = _beyond(condition, price, threshold)
     now_str = now.strftime(TIME_FMT)
 
@@ -313,7 +319,7 @@ def format_rule_message(
             f"当前 {fmt_price(price)}"
         )
     return (
-        f"汇率提醒: {name} {type_name}为 {price}，已{condition}设定的阈值 {threshold}！"
+        f"汇率提醒: {name} {type_name}为 {fmt_price(price)}，已{condition}设定的阈值 {threshold}！"
     )
 
 
@@ -327,6 +333,54 @@ def new_digest(settings: dict, now: datetime) -> dict:
         "rules": {},
         "events": [],
     }
+
+
+def digest_rule_key(currency: str, price_type: str, condition: str, threshold) -> str:
+    """使用浮点数的往返表示，统一 7 和 7.0，同时保留不同阈值的精度。"""
+    return f"{currency}|{price_type}|{condition}|{float(threshold)!r}"
+
+
+def _digest_time(value) -> datetime | None:
+    try:
+        return datetime.strptime(value, TIME_FMT)
+    except (TypeError, ValueError):
+        return None
+
+
+def restore_digest_rule(rules: dict, key: str, entry: dict) -> None:
+    """沿用旧键中的币种别名，以条目中已校验的阈值为准，合并同一规则。"""
+    prefix = f"|{entry['type']}|{entry['condition']}"
+    currency, sep, suffix = key.rpartition(prefix)
+    # 兼容无阈值的三段键和带阈值的四段键，其他格式原样保留。
+    if not sep or not currency or (suffix and not suffix.startswith("|")):
+        rules[key] = entry
+        return
+    key = digest_rule_key(
+        currency, entry["type"], entry["condition"], entry["threshold"]
+    )
+    existing = rules.get(key)
+    if existing is None:
+        rules[key] = entry
+        return
+
+    existing["count"] += entry["count"]
+    first = _digest_time(entry.get("first_time"))
+    previous = _digest_time(existing.get("first_time"))
+    if first is not None and (previous is None or first < previous):
+        existing.update(first_time=entry["first_time"], first_price=entry["first_price"])
+    lower = entry["condition"] == "低于"
+    price = entry["extreme_price"]
+    if (lower and price < existing["extreme_price"]) or (
+        not lower and price > existing["extreme_price"]
+    ):
+        existing.update(extreme_price=price, extreme_time=entry.get("extreme_time"))
+    elif price == existing["extreme_price"]:
+        candidate_time = _digest_time(entry.get("extreme_time"))
+        current_time = _digest_time(existing.get("extreme_time"))
+        if candidate_time is not None and (
+            current_time is None or candidate_time < current_time
+        ):
+            existing["extreme_time"] = entry["extreme_time"]
 
 
 def digest_update_rule(
@@ -360,12 +414,12 @@ def digest_update_rule(
     if better:
         entry["extreme_price"] = price
         entry["extreme_time"] = now_str
-    return True
+    return create or better
 
 
 def digest_add_event(digest: dict, now: datetime, line: str) -> None:
     events = digest.setdefault("events", [])
-    events.append(f"{now.strftime('%H:%M')} {line}")
+    events.append(f"{now.strftime('%m-%d %H:%M')} {line}")
     if len(events) > DIGEST_EVENT_LIMIT:
         del events[: len(events) - DIGEST_EVENT_LIMIT]
 
@@ -408,6 +462,8 @@ def append_tick(
     ticks: list, now: datetime, buy: float, sell: float, publish: str
 ) -> bool:
     """价格或发布时间有变化时追加一条明细，并清理超期数据。返回是否追加。"""
+    if not all(math.isfinite(p) and p > 0 for p in (buy, sell)):
+        return False
     last = ticks[-1] if ticks else None
     appended = False
     if (
@@ -426,11 +482,13 @@ def append_tick(
         )
         appended = True
 
-    # 保留期外的数据只留最后一条，作为窗口计算的基准价
     cutoff = (now - timedelta(hours=TICK_RETENTION_HOURS)).strftime(TIME_FMT)
-    old = [i for i, item in enumerate(ticks) if item.get("time", "") < cutoff]
-    if len(old) > 1:
-        del ticks[: old[-1]]
+    # 48 小时按每分钟一条预留容量。
+    limit = TICK_RETENTION_HOURS * 60 + 1
+    first = max(0, len(ticks) - limit)
+    while first < len(ticks) and ticks[first].get("time", "") < cutoff:
+        first += 1
+    del ticks[:first]
     return appended
 
 
@@ -444,22 +502,31 @@ def window_change(
     if len(ticks) < 2:
         return 0.0, 0.0
     start = (now - timedelta(minutes=window_minutes)).strftime(TIME_FMT)
-    base = ticks[0]
+    # 最多向窗口前再回溯一个窗口，休市后从第一条新报价重新计算。
+    cutoff = (now - timedelta(minutes=2 * window_minutes)).strftime(TIME_FMT)
+    base = None
     for item in ticks:
+        if item.get("time", "") < cutoff:
+            continue
+        if base is None:
+            base = item
         if item.get("time", "") <= start:
             base = item
         else:
             break
+    if base is None:
+        return 0.0, 0.0
     current = ticks[-1]
 
     def pct(key: str) -> float:
         try:
             old, new = float(base[key]), float(current[key])
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):
             return 0.0
-        if old <= 0 or new <= 0:
+        if not all(math.isfinite(p) and p > 0 for p in (old, new)):
             return 0.0
-        return (new - old) / old * 100
+        change = (new - old) / old * 100
+        return change if math.isfinite(change) else 0.0
 
     return pct("buy"), pct("sell")
 
@@ -477,11 +544,71 @@ def new_volatility_state() -> dict:
     }
 
 
+def finite_number(value) -> float | None:
+    """从持久化数据读取有限数值，不把开关当成价格。"""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def valid_prices(record, *keys) -> bool:
+    """逐项校验从 JSON 读取的价格，并统一为可比较的数值。"""
+    if not isinstance(record, dict):
+        return False
+    for key in keys:
+        price = finite_number(record.get(key))
+        if price is None or price <= 0:
+            return False
+        record[key] = price
+    return True
+
+
+def normalize_volatility_state(raw) -> dict:
+    """恢复可用的加速状态，分别处理两条价格轨迹，避免坏极值触发转折。"""
+    state = new_volatility_state()
+    if not isinstance(raw, dict):
+        return state
+    if raw.get("mode") == "fast":
+        state["mode"] = "fast"
+    for key in ("since", "cooldown_until"):
+        if isinstance(raw.get(key), str):
+            state[key] = raw[key]
+    if type(raw.get("calm_checks")) is int:
+        state["calm_checks"] = max(0, raw["calm_checks"])
+    state["change_pct"] = finite_number(raw.get("change_pct")) or 0.0
+    if raw.get("change_type") == "buy":
+        state["change_type"] = "buy"
+    for side in ("buy", "sell"):
+        track = raw.get(side)
+        if not isinstance(track, dict):
+            continue
+        track = track.copy()
+        if track.get("dir") in ("up", "down"):
+            if not valid_prices(track, "ext"):
+                continue
+        elif not valid_prices(track, "hi", "lo"):
+            continue
+        turn = track.get("last_turn")
+        if not (
+            isinstance(turn, dict)
+            and turn.get("dir") in ("up", "down")
+            and isinstance(turn.get("time"), str)
+        ):
+            track.pop("last_turn", None)
+        state[side] = track
+    return state
+
+
 def update_mode(
     vstate: dict, change_abs: float, now: datetime, params: dict, eligible: bool
 ) -> str | None:
     """根据窗口涨跌幅切换加速模式。返回 enter / exit / timeout / None。"""
     now_str = now.strftime(TIME_FMT)
+    params = effective_params(params)
     # 任何方式退出加速后都进入冷却期，防止连续多轮加速导致请求过密
     cooldown_until = (now + timedelta(minutes=params["cooldown_minutes"])).strftime(
         TIME_FMT
@@ -495,12 +622,20 @@ def update_mode(
         try:
             since = datetime.strptime(vstate.get("since", ""), TIME_FMT)
         except (TypeError, ValueError):
-            since = now
-        if now - since >= timedelta(minutes=params["max_fast_minutes"]):
+            since = None
+        if (
+            since is None
+            or since > now
+            or now - since >= timedelta(minutes=params["max_fast_minutes"])
+        ):
             vstate.update(
                 mode="normal", since="", calm_checks=0, cooldown_until=cooldown_until
             )
             return "timeout"
+        if not math.isfinite(change_abs):
+            return None
+        if not isinstance(vstate.get("calm_checks"), int):
+            vstate["calm_checks"] = 0
         if change_abs < params["exit_pct"]:
             vstate["calm_checks"] = int(vstate.get("calm_checks", 0)) + 1
         else:
@@ -512,9 +647,17 @@ def update_mode(
             return "exit"
         return None
 
-    if not eligible or change_abs < params["trigger_pct"]:
+    if (
+        not eligible
+        or not math.isfinite(change_abs)
+        or change_abs < params["trigger_pct"]
+    ):
         return None
-    if vstate.get("cooldown_until") and now_str < vstate["cooldown_until"]:
+    try:
+        cooldown = datetime.strptime(vstate.get("cooldown_until", ""), TIME_FMT)
+    except (TypeError, ValueError):
+        cooldown = now
+    if now < cooldown:
         return None
     vstate.update(mode="fast", since=now_str, calm_checks=0, cooldown_until="")
     return "enter"
@@ -528,7 +671,7 @@ def update_zigzag(
     track 记录当前方向（up/down/空）与这一段的极值。方向未定时，先等价格
     相对起点的高低点走出一个反转幅度来确定方向，这一步不算转折。
     """
-    if price <= 0:
+    if not math.isfinite(price) or price <= 0:
         return None
     r = reversal_pct / 100
     now_str = now.strftime(TIME_FMT)
@@ -787,7 +930,6 @@ def parse_menu_action(text: str, current_settings: dict) -> dict:
                 return {
                     "action": "patch",
                     "patch": {
-                        "quiet_enabled": True,
                         "quiet_start": start,
                         "quiet_end": end,
                     },
@@ -1063,11 +1205,9 @@ _OTHER_BANK_CHINESE_KEYWORDS = (
     "招商银行",
     "招行",
     "建设银行",
-    "建行",
     "农业银行",
     "农行",
     "交通银行",
-    "交行",
     "浦发",
     "平安银行",
     "中信银行",
@@ -1087,7 +1227,7 @@ _OTHER_BANK_CHINESE_KEYWORDS = (
 )
 
 _OTHER_BANK_ASCII_PATTERN = re.compile(
-    r"(?<![a-z0-9])(boc|cmb|ccb|abc|hsbc)(?![a-z0-9])",
+    r"(?<![a-z0-9])(boc|cmb|ccb|abc(?=\s*(?:银行|bank))|hsbc)(?![a-z0-9])",
     re.IGNORECASE,
 )
 
@@ -1209,6 +1349,9 @@ _FX_ACTION_KEYWORDS = (
 
 def _mentions_any_other_bank(text: str) -> bool:
     """只要文本提及任何其他银行（即使同时提及工行）就返回 True。"""
+    # 排除“提交行为”“构建行情”等跨词命中。
+    if re.search(r"(?<!提)交行(?!为)|(?<!构)建行(?!情)", text):
+        return True
     if any(bank in text for bank in _OTHER_BANK_CHINESE_KEYWORDS):
         return True
     return bool(_OTHER_BANK_ASCII_PATTERN.search(text))
@@ -1252,7 +1395,7 @@ def should_hint_icbc_tools(text: str, extra_currencies=()) -> bool:
         return False
     if _ICBC_TOKEN_PATTERN.search(raw):
         return True
-    if any(kw in raw for kw in _FX_STRONG_KEYWORDS):
+    if any(kw in raw for kw in _FX_STRONG_KEYWORDS + _LOCAL_ALERT_ONLY_KEYWORDS):
         return True
     if not _mentions_currency(raw, extra_currencies=extra_currencies):
         return False
@@ -1278,7 +1421,7 @@ def build_llm_tool_hint(active_tool_names) -> str:
             f"{LLM_RATE_TOOL_HINT_MARKER} 当前会话已启用本插件实时汇率工具（{tool_list}）。"
             "当用户询问外汇实时汇率、购汇价、结汇价、现钞价或常用汇率汇总时，"
             "除非用户明确指定其他银行，否则请直接调用 icbc_query_rate 获取实时牌价，"
-            "不要改用网页搜索（web_search / tavily）抓取银行网页，也不要声称取不到实时行情；"
+            "用户要求联网、比较或分析原因时，可另用网页搜索（web_search / tavily）补充；"
             "涉及汇率监控规则、曲线走势图或提醒设置时，请直接调用对应的 icbc_* 工具。"
         )
     return (
@@ -1318,6 +1461,14 @@ _WEB_SEARCH_TOOL_ALIASES = frozenset(
 
 # 出现这些词说明用户确实需要联网新闻/分析/跨行比较/指定网页，保留搜索工具不让位
 _WEB_SEARCH_KEEP_KEYWORDS = (
+    "官网",
+    "网址",
+    "电话",
+    "代码",
+    "教程",
+    "编程",
+    "示例",
+    "原理",
     "搜索",
     "搜一下",
     "联网",
@@ -1420,6 +1571,12 @@ def should_suppress_web_search_for_icbc(
         return False
     if not should_hint_icbc_tools(raw, extra_currencies=extra_currencies):
         return False
-    if "icbc_query_rate" in active:
+    if any(kw in raw for kw in _LOCAL_ALERT_ONLY_KEYWORDS):
         return True
-    return any(kw in raw for kw in _LOCAL_ALERT_ONLY_KEYWORDS)
+    return "icbc_query_rate" in active and (
+        _mentions_currency(raw, extra_currencies)
+        or any(
+            kw in raw
+            for kw in ("牌价", "购汇价", "结汇价", "实时汇率", "今日汇率", "汇率汇总")
+        )
+    )
