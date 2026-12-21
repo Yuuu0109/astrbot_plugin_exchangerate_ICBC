@@ -1076,6 +1076,59 @@ class PluginTestBase(unittest.TestCase):
         )
 
 
+class ChartScheduleTests(PluginTestBase):
+    def setUp(self):
+        super().setUp()
+        self.plugin.data["chart_auto_send"][self.umo] = True
+        self.plugin.data["chart_monitors"][self.umo] = ["美元"]
+
+    def test_cached_due_time_is_not_skipped_after_timeout(self):
+        monday_before_noon = datetime(2026, 1, 5, 11, 59, 30)
+        monday_after_noon = datetime(2026, 1, 5, 12, 0, 1)
+
+        first = self.plugin._chart_next_time(self.umo, monday_before_noon)
+        self.assertEqual(first, datetime(2026, 1, 5, 12, 0))
+
+        # 模拟 asyncio.wait_for 超时后的下一轮。缓存的周一 12 点计划
+        # 必须保留，不能被重新计算成下一个工作日。
+        due = self.plugin._chart_next_time(self.umo, monday_after_noon)
+        self.assertEqual(due, first)
+        self.assertLessEqual(due, monday_after_noon)
+
+    def test_schedule_advances_to_next_workday_after_delivery(self):
+        monday_after_noon = datetime(2026, 1, 5, 12, 0, 1)
+        self.plugin._chart_next_time(
+            self.umo, datetime(2026, 1, 5, 11, 59, 30)
+        )
+
+        self.plugin._advance_chart_schedule([self.umo], monday_after_noon)
+
+        self.assertEqual(
+            self.plugin._chart_next_time(self.umo, monday_after_noon),
+            datetime(2026, 1, 6, 12, 0),
+        )
+
+    def test_loop_dispatches_cached_due_session(self):
+        async def scenario():
+            plugin = self.plugin
+            plugin._chart_next_times[self.umo] = (
+                plugin._chart_cron_for(self.umo),
+                datetime.now() - timedelta(seconds=1),
+            )
+            dispatched = []
+
+            async def send(session_ids):
+                dispatched.append(session_ids)
+                # 让本次循环在完成一次调度后结束，避免测试进入下一轮等待。
+                raise asyncio.CancelledError
+
+            plugin._auto_send_charts = send
+            await plugin.chart_push_loop()
+            self.assertEqual(dispatched, [[self.umo]])
+
+        run_async(scenario)
+
+
 # --------------------------------------------------------------------------
 # 一步直达
 # --------------------------------------------------------------------------

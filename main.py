@@ -149,6 +149,9 @@ class ICBCExchangeRatePlugin(Star):
         self.chart_push_task: asyncio.Task | None = None
         self._monitor_wakeup = asyncio.Event()
         self._chart_wakeup = asyncio.Event()
+        # 会话 -> (生效的 cron, 已计算的下一次触发时间)。只保存在内存中，
+        # 避免超时唤醒后用当前时间重新计算而跳过已经到期的推送。
+        self._chart_next_times: dict[str, tuple[str, datetime]] = {}
         self._lock = asyncio.Lock()
         # 已打开提醒菜单的 (会话, 发送者)：首次 yield 前就占坑，防止同一人并发连发
         # 两次 /icbc_set 重复注册会话控制器。
@@ -2802,6 +2805,28 @@ class ICBCExchangeRatePlugin(Star):
             return per_session
         return default_cron
 
+    def _chart_next_time(self, session_id: str, now: datetime) -> datetime:
+        """返回并缓存会话下一次触发时间，直到该计划被执行或 cron 改变。"""
+        cron_expr = self._chart_cron_for(session_id)
+        cached = self._chart_next_times.get(session_id)
+        if cached is not None and cached[0] == cron_expr:
+            return cached[1]
+        next_time = croniter.croniter(cron_expr, now).get_next(datetime)
+        self._chart_next_times[session_id] = (cron_expr, next_time)
+        return next_time
+
+    def _advance_chart_schedule(self, session_ids, now: datetime):
+        """发送完成后为会话计算下一次未来触发时间。"""
+        for session_id in session_ids:
+            cron_expr = self._chart_cron_for(session_id)
+            try:
+                next_time = croniter.croniter(cron_expr, now).get_next(datetime)
+            except Exception as e:  # noqa: BLE001 - 单个会话配置异常不应中断调度
+                logger.warning(f"会话 {session_id} 的推送计划无效: {e}")
+                self._chart_next_times.pop(session_id, None)
+                continue
+            self._chart_next_times[session_id] = (cron_expr, next_time)
+
     async def _auto_send_charts(self, session_ids=None):
         """向开启了自动推送的会话发送追踪币种的走势图。
 
@@ -3333,6 +3358,7 @@ class ICBCExchangeRatePlugin(Star):
             try:
                 now = datetime.now()
                 pending: list[tuple[datetime, str]] = []
+                active_sessions = set()
                 for session_id, enabled in (
                     self.data.get("chart_auto_send") or {}
                 ).items():
@@ -3340,14 +3366,18 @@ class ICBCExchangeRatePlugin(Star):
                         continue
                     if not (self.data.get("chart_monitors") or {}).get(session_id):
                         continue
+                    active_sessions.add(session_id)
                     try:
-                        next_time = croniter.croniter(
-                            self._chart_cron_for(session_id), now
-                        ).get_next(datetime)
+                        next_time = self._chart_next_time(session_id, now)
                     except Exception as e:  # noqa: BLE001 - 单个会话配置异常不应中断调度
                         logger.warning(f"会话 {session_id} 的推送计划无效: {e}")
                         continue
                     pending.append((next_time, session_id))
+
+                # 关闭自动推送或移除最后一个追踪币种后，丢弃旧计划，
+                # 重新开启时从当前时间计算下一次触发点。
+                for session_id in set(self._chart_next_times) - active_sessions:
+                    self._chart_next_times.pop(session_id, None)
 
                 if not pending:
                     # 没有需要推送的会话：等唤醒或定期复查，以便及时接上新增的会话
@@ -3359,21 +3389,26 @@ class ICBCExchangeRatePlugin(Star):
                     continue
 
                 next_time, _ = min(pending, key=lambda item: item[0])
-                sleep_seconds = max((next_time - now).total_seconds(), 1)
-                try:
-                    await asyncio.wait_for(
-                        self._chart_wakeup.wait(), timeout=sleep_seconds
-                    )
-                    self._chart_wakeup.clear()
-                    # 被唤醒说明配置已变更，重新计算
-                    continue
-                except asyncio.TimeoutError:
-                    pass
+                sleep_seconds = (next_time - now).total_seconds()
+                if sleep_seconds > 0:
+                    try:
+                        await asyncio.wait_for(
+                            self._chart_wakeup.wait(), timeout=sleep_seconds
+                        )
+                        self._chart_wakeup.clear()
+                        # 被唤醒说明配置已变更，重新计算等待时间，
+                        # 已缓存的计划会继续保留，除非 cron 已发生变化。
+                        continue
+                    except asyncio.TimeoutError:
+                        pass
 
-                # 只推送与最近触发时刻一致（同一分钟到期）的会话
-                due = [sid for fire_at, sid in pending if fire_at <= next_time]
+                # 超时后使用缓存的触发时间，收集所有已经到期的会话，
+                # 不能用当前时间重新调用 croniter，否则会跳过本次推送。
+                due_now = datetime.now()
+                due = [sid for fire_at, sid in pending if fire_at <= due_now]
                 if due:
                     await self._auto_send_charts(due)
+                    self._advance_chart_schedule(due, datetime.now())
 
             except asyncio.CancelledError:
                 break
